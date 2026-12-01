@@ -131,6 +131,10 @@ class MainWindow(QMainWindow):
         # _maybe_auto_detect_offset -- rather than needing the user to find
         # and click "Auto-detect offset" themselves every time.
         self._auto_offset_triggered_for: tuple[Path | None, Path | None] | None = None
+        # Whether the in-flight/last Auto-detect-offset run was the automatic
+        # one (_maybe_auto_detect_offset) or an explicit button click -- see
+        # _on_auto_offset_ready's confidence gating.
+        self._auto_offset_is_automatic: bool = False
         # Raw (tab's own timeline, seconds) start time of every actually-played
         # note, rests excluded -- used only by _on_auto_detect_offset_clicked.
         self._tab_note_onsets_sec: list[float] | None = None
@@ -606,6 +610,7 @@ class MainWindow(QMainWindow):
         if self._auto_offset_triggered_for == key:
             return
         self._auto_offset_triggered_for = key
+        self._auto_offset_is_automatic = True
         self._run_worker(
             _estimate_tab_offset_from_file, self.sep_result.stems["guitar"], self._tab_note_onsets_sec,
             status="Auto-aligning the tab to the song...",
@@ -616,14 +621,33 @@ class MainWindow(QMainWindow):
         if self.sep_result is None or not self._tab_note_onsets_sec:
             return
         self._auto_offset_triggered_for = (self.song_path, self.tab_path)
+        self._auto_offset_is_automatic = False
         self._run_worker(
             _estimate_tab_offset_from_file, self.sep_result.stems["guitar"], self._tab_note_onsets_sec,
             status="Analyzing the separated guitar stem against the tab's rhythm...",
             on_success=self._on_auto_offset_ready,
         )
 
+    # Below this, the automatic background run (_maybe_auto_detect_offset)
+    # won't silently overwrite Manual offset -- confirmed on a real song
+    # (a fast, steady palm-muted intro with no rests for a long stretch)
+    # where the coarse whole-song correlation found essentially no real
+    # signal at all (confidence 0.01, scores for every candidate offset
+    # within noise of each other) and landed on +25.59s, nowhere near the
+    # true alignment. A user who never asked for auto-detection shouldn't
+    # have Manual offset silently jump to a number like that.
+    _AUTO_APPLY_CONFIDENCE_MIN = 0.3
+
     def _on_auto_offset_ready(self, result: tuple[float, float]):
         offset, confidence = result
+        if self._auto_offset_is_automatic and confidence < self._AUTO_APPLY_CONFIDENCE_MIN:
+            self.status_label.setText(
+                f"Couldn't confidently auto-align the tab to the song (confidence {confidence:.2f}) -- "
+                "this section's rhythm may be too repetitive/steady to tell apart. Manual offset left "
+                "as-is; set it by ear (watch the tab cursor against playback), or press 'Auto-detect "
+                "offset' yourself to see its best guess anyway."
+            )
+            return
         self.tab_offset_spin.setValue(offset)
         if confidence >= 0.5:
             confidence_note = "looks like a confident match"
