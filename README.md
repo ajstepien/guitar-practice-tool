@@ -28,6 +28,12 @@ pick one, extract it anywhere, and run the .exe inside:
   extract it with [7-Zip](https://www.7-zip.org/) or another tool that
   supports that format.
 
+**The very first song you separate will be slow regardless of CPU/GPU** --
+Demucs downloads its model weights (~80-300MB) from Hugging Face the first
+time it's used, which can itself take a minute or two depending on your
+connection. That's a one-time cost; the model is cached after that, and
+every song after the first uses the real CPU/GPU speed described above.
+
 ## Setup
 
 Requires **Python 3.10 or 3.11**, **ffmpeg**, and (recommended) an NVIDIA GPU
