@@ -9,11 +9,11 @@ uses (isChecked/setChecked/toggled/setEnabled/setToolTip/text): swapping the
 constructor call is enough, no call-site logic needs to change.
 """
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, Property
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, Property
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QAbstractButton, QSizePolicy
 
-from ui.theme import ACCENT, ACCENT_HOVER, BORDER, NEUTRAL, TEXT, TEXT_MUTED
+from ui.theme import current_palette
 
 _TRACK_W = 38
 _TRACK_H = 20
@@ -45,6 +45,16 @@ class ToggleSwitch(QAbstractButton):
 
     thumbX = Property(float, _get_thumb_x, _set_thumb_x)
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # Qt sends this to every descendant whenever an ancestor's
+        # setStyleSheet() changes -- even though this widget paints itself
+        # by hand instead of through QSS, so it still needs telling to
+        # repaint with the new theme's colors (read live via
+        # ui.theme.current_palette() in paintEvent below).
+        if event.type() == QEvent.Type.StyleChange:
+            self.update()
+
     def _animate_to_state(self, checked: bool):
         end = float(_TRACK_W - _TRACK_H + _THUMB_MARGIN) if checked else float(_THUMB_MARGIN)
         self._anim.stop()
@@ -59,6 +69,7 @@ class ToggleSwitch(QAbstractButton):
         return QSize(_TRACK_W + extra, max(_TRACK_H, fm.height()) + 4)
 
     def paintEvent(self, _event):
+        palette = current_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -67,11 +78,11 @@ class ToggleSwitch(QAbstractButton):
         hovered = self.underMouse() and self.isEnabled()
 
         if not self.isEnabled():
-            track_color = QColor(BORDER)
+            track_color = QColor(palette["border"])
         elif checked:
-            track_color = QColor(ACCENT_HOVER if hovered else ACCENT)
+            track_color = QColor(palette["accent_hover"] if hovered else palette["accent"])
         else:
-            track_color = QColor(NEUTRAL if hovered else BORDER)
+            track_color = QColor(palette["neutral"] if hovered else palette["border"])
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(track_color)
@@ -79,10 +90,10 @@ class ToggleSwitch(QAbstractButton):
 
         thumb_d = _TRACK_H - 2 * _THUMB_MARGIN
         thumb_rect = QRectF(self._thumb_x, track_rect.top() + _THUMB_MARGIN, thumb_d, thumb_d)
-        painter.setBrush(QColor("#ffffff") if (checked or not self.isEnabled()) else QColor(TEXT))
+        painter.setBrush(QColor("#ffffff") if (checked or not self.isEnabled()) else QColor(palette["text"]))
         painter.drawEllipse(thumb_rect)
 
         if self.text():
-            painter.setPen(QColor(TEXT if self.isEnabled() else TEXT_MUTED))
+            painter.setPen(QColor(palette["text"] if self.isEnabled() else palette["text_muted"]))
             text_rect = QRectF(_TRACK_W + _TEXT_GAP, 0, self.width() - _TRACK_W - _TEXT_GAP, self.height())
             painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), self.text())

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -45,7 +47,7 @@ from mixer.stretch import stretch_arrays_in_sync
 from separation.separate import SeparationResult, separate as run_separate
 from ui.live_mixer import LiveStemMixer
 from ui.tab_view_widget import TabSyncView
-from ui.theme import DEFAULT_THEME, THEMES, apply_theme
+from ui.theme import DEFAULT_THEME, THEMES, apply_theme, is_dark_theme
 from ui.widgets import ToggleSwitch
 
 DEFAULT_CACHE_DIR = Path(__file__).parent.parent / "cache"
@@ -431,12 +433,28 @@ class MainWindow(QMainWindow):
         tab_layout.addWidget(self.tab_view)
         layout.addWidget(tab_group, stretch=1)
 
-        self.setCentralWidget(root)
+        # Wrapped in a QScrollArea rather than set directly as the central
+        # widget -- this window has a lot of stacked group boxes (and keeps
+        # growing them), so on a smaller screen or a shrunk window the
+        # content used to just get clipped with no way to reach the rest of
+        # it. setWidgetResizable makes `root` fill the viewport's width and
+        # grow vertically as needed, with a scrollbar appearing only once
+        # it's taller than the visible area.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(root)
+        self.setCentralWidget(scroll)
+        self.setMinimumSize(560, 400)
+        # tab_view's own initial dark/light sync happens on its loadFinished
+        # (see ui/tab_view_widget.py::TabSyncView), not here -- its page
+        # loads asynchronously, so calling set_dark_mode this early would be
+        # a silent no-op.
         apply_theme(self, DEFAULT_THEME)
 
     def _on_theme_changed(self, theme_name: str):
         apply_theme(self, theme_name)
-        self.tab_view.set_dark_mode(theme_name == "Dark")
+        self.tab_view.set_dark_mode(is_dark_theme(theme_name))
 
     # -- stem checkboxes ----------------------------------------------------
 

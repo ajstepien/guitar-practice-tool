@@ -16,12 +16,17 @@ a backing track WAV to play along with (e.g. in AmpliTube's 8-track player).
 
 ## Download (no Python required)
 
-A standalone Windows build is available on the
+Two standalone Windows builds are available on the
 [Releases page](https://github.com/ajstepien/guitar-practice-tool/releases) --
-download `GuitarPracticeTool-CPU-win64.zip`, extract it anywhere, and run
-`GuitarPracticeTool.exe`. This is a CPU-only build (no GPU/CUDA needed), so
-stem separation is much slower than the GPU setup below -- expect a few
-minutes per song rather than tens of seconds.
+pick one, extract it anywhere, and run the .exe inside:
+
+- **CPU build** (`GuitarPracticeTool-CPU-win64.zip`) -- works on any Windows
+  PC, no GPU needed. Stem separation is slow (a few minutes per song).
+- **GPU build** (`GuitarPracticeTool-GPU-win64.7z`) -- for an NVIDIA GPU with
+  CUDA support. Stem separation is much faster (tens of seconds per song).
+  This one is a `.7z` archive (smaller download, since it bundles CUDA) --
+  extract it with [7-Zip](https://www.7-zip.org/) or another tool that
+  supports that format.
 
 ## Setup
 
@@ -103,9 +108,18 @@ pip install pyinstaller
 pyinstaller --name GuitarPracticeTool --onedir --noconsole --noupx --add-data "ui/tab_view;ui/tab_view" launch_gui.py
 ```
 
-The build needs a **CPU-only** torch/torchaudio install (see above) in
-whichever environment runs PyInstaller, or the result will try to pull in
-CUDA. Output lands in `dist/GuitarPracticeTool/`.
+Use a CPU-only torch/torchaudio install (see above) for a CPU build, or the
+CUDA one for a GPU build -- whichever is installed in the environment that
+runs PyInstaller is what gets bundled. Output lands in
+`dist/GuitarPracticeTool/`.
+
+**Important:** the venv you build from can't live under a path with a comma
+in it (PySide6's PyInstaller hook mis-parses the Qt plugin directory path in
+that case -- `Qt plugin directory '...' does not exist!`). This repo's own
+checkout path has a comma in it on the machine this was built on, so the
+actual release builds were made from a venv created elsewhere, not `.venv/`
+in this folder. The project source itself can still live under a comma;
+only the *build tool's own* venv needs to avoid one.
 
 ## Third-party assets
 

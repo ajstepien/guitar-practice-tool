@@ -11,6 +11,7 @@ from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from ui.tab_server import TabServer
+from ui.theme import current_theme_name, is_dark_theme
 
 BEAT_TIMES_POLL_INTERVAL_MS = 200
 BEAT_TIMES_POLL_TIMEOUT_MS = 8000
@@ -21,6 +22,15 @@ class TabSyncView(QWebEngineView):
         super().__init__(parent)
         self._server = TabServer()
         self.setUrl(QUrl(f"http://127.0.0.1:{self._server.port}/index.html"))
+        # index.html defaults to dark mode on its own (matching the app's
+        # own DEFAULT_THEME), but setUrl()/load() is async -- calling
+        # set_dark_mode() right after construction, before this page has
+        # actually finished loading, would silently do nothing (window.
+        # setDarkMode doesn't exist yet). loadFinished fires once the page
+        # (and its script) is ready, so this is what actually keeps a
+        # non-default starting theme in sync, not just a theme switched to
+        # after the app is already up.
+        self.loadFinished.connect(self._on_load_finished)
         # QtWebEngine defaults to requiring a real user gesture (a click
         # Chromium itself sees) before letting a page's Web Audio actually
         # produce sound -- our Play button is a native Qt widget, not an
@@ -57,6 +67,10 @@ class TabSyncView(QWebEngineView):
 
     def set_playing(self, playing: bool):
         self.page().runJavaScript(f"window.setPlaying({'true' if playing else 'false'});")
+
+    def _on_load_finished(self, ok: bool):
+        if ok:
+            self.set_dark_mode(is_dark_theme(current_theme_name()))
 
     def set_dark_mode(self, is_dark: bool):
         """Keeps this separate web page's colors in sync with the app's own
