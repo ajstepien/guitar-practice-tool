@@ -280,6 +280,7 @@ class MainWindow(QMainWindow):
         self.click_combo.addItems(CLICK_MODES)
         self.click_combo.setCurrentText("fixed")
         self.click_combo.currentTextChanged.connect(self._schedule_rebuild)
+        self.click_combo.currentTextChanged.connect(self._on_click_mode_changed)
         export_layout.addWidget(self.click_combo)
         export_layout.addWidget(QLabel("Start bar:"))
         self.start_bar_spin = QSpinBox()
@@ -646,6 +647,22 @@ class MainWindow(QMainWindow):
         nudge_sec = self.tab_offset_spin.value()
         return [(t + nudge_sec, is_downbeat) for t, is_downbeat in self._tab_metronome_beats]
 
+    def _tab_tempo_at(self, tab_click_events: list[tuple[float, bool]], playback_start_sec: float) -> float:
+        """Local BPM at `playback_start_sec`'s position in the tab's own beat
+        grid -- used for the count-in's tempo so it matches whichever section
+        --start-bar actually lands in, rather than always the tab's very
+        first bar (a different, possibly much slower/faster tempo entirely,
+        on a song with real tempo changes -- confirmed on a real tab that
+        alternates 215/115 BPM across its bars).
+        """
+        times = [t for t, _ in tab_click_events]
+        if len(times) < 2:
+            return self._tab_first_tempo or 120.0
+        idx = next((i for i, t in enumerate(times) if t >= playback_start_sec), len(times) - 1)
+        idx = min(idx, len(times) - 2)
+        interval = times[idx + 1] - times[idx]
+        return 60.0 / interval if interval > 0 else (self._tab_first_tempo or 120.0)
+
     def _tab_anchor_offset(
         self, tab_click_events: list[tuple[float, bool]], playback_start_sec: float, downbeat_offset_sec: float
     ) -> float:
@@ -905,12 +922,30 @@ class MainWindow(QMainWindow):
         """Returns (playback_start_sec, downbeat_offset_sec) for the current
         --start-bar setting, shared by both the mixed and separate-tracks
         build paths so they can never disagree on timing.
+
+        When a tab is loaded, its own bar grid (see `_tab_metronome_beats`)
+        gives every bar's real start time -- including across tempo changes
+        a single detected/overridden BPM can't represent (confirmed on a
+        real song that alternates 215/115 BPM throughout: a constant
+        `bar_duration` guess is only ever right for the bars at that one
+        tempo). That's strictly more accurate for bar navigation than the
+        constant-bar-duration fallback below, regardless of which click
+        mode is selected -- --start-bar picks a point in the song, which
+        doesn't depend on what the click track sounds like.
         """
-        bar_duration = info.time_signature * beat_interval(info.bpm)
         start_bar = self.start_bar_spin.value()
         if start_bar <= 1:
             return 0.0, info.first_downbeat
-        playback_start_sec = info.first_downbeat + (start_bar - 1) * bar_duration
+
+        if self._tab_metronome_beats is not None:
+            downbeats = [t for t, is_downbeat in self._tab_metronome_beats if is_downbeat]
+            if start_bar > len(downbeats):
+                raise ValueError(f"Start bar {start_bar} is past the tab's last bar ({len(downbeats)}).")
+            playback_start_sec = downbeats[start_bar - 1] + self.tab_offset_spin.value()
+        else:
+            bar_duration = info.time_signature * beat_interval(info.bpm)
+            playback_start_sec = info.first_downbeat + (start_bar - 1) * bar_duration
+
         if playback_start_sec >= song_duration:
             raise ValueError(
                 f"Start bar {start_bar} is past the end of the song ({song_duration:.1f}s long)."
@@ -946,7 +981,7 @@ class MainWindow(QMainWindow):
             playback_start_sec=playback_start_sec,
             downbeat_offset_sec=downbeat_offset_sec,
             tab_click_events=tab_click_events,
-            count_in_bpm=self._tab_first_tempo if click_mode == "tab" else None,
+            count_in_bpm=self._tab_tempo_at(tab_click_events, playback_start_sec) if click_mode == "tab" else None,
         )
 
         tracks = result.tracks
@@ -968,6 +1003,23 @@ class MainWindow(QMainWindow):
             downbeat_offset_sec=downbeat_offset_sec,
             speed=speed,
         )
+
+    def _on_click_mode_changed(self, mode: str):
+        """'tab' mode drives the metronome, export timing, and --start-bar
+        entirely from the loaded tab's own tempo map (_tab_click_events_for_build,
+        _timing_for) -- the BPM/Offset fields have no effect on any of that in
+        this mode, so grey them out rather than leave a now-unused (and, for a
+        song with real tempo changes a single BPM can't represent, possibly
+        very wrong-looking) number on screen next to the tab's correct one.
+        """
+        in_tab_mode = mode == "tab"
+        tooltip = (
+            "Ignored in 'tab' click mode -- tempo and downbeat come from the loaded tab instead."
+            if in_tab_mode else ""
+        )
+        for widget in (self.bpm_spin, self.offset_spin):
+            widget.setEnabled(not in_tab_mode)
+            widget.setToolTip(tooltip)
 
     def _schedule_rebuild(self, *_args):
         """Connected to every control that affects the aligned-tracks

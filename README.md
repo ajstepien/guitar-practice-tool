@@ -11,7 +11,10 @@ a backing track WAV to play along with (e.g. in AmpliTube's 8-track player).
   fixed grid.
 - Load a Guitar Pro tab (.gp/.gp3/.gp4/.gp5/.gpx) alongside the song, synced and
   scrolling with playback, with a track picker for multi-instrument tabs and a
-  choice of guitar tones (clean/overdriven/distortion, etc).
+  choice of guitar tones (clean/overdriven/distortion, etc). If the tab has real
+  tempo changes (e.g. a slow intro into a faster verse), loading it switches the
+  metronome/count-in/export to follow the tab's own tempo map instead of one
+  constant BPM -- click mode "tab" in the UI, switched to automatically.
 - Export a WAV backing track, optionally starting from a specific bar.
 
 ## Download (no Python required)
