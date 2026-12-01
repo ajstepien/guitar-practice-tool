@@ -13,3 +13,9 @@ __pycache__/
 
 # Logs from manual test launches
 *.log
+
+# PyInstaller build artifacts (the released .exe is a GitHub Release asset,
+# not committed -- see README)
+build/
+dist/
+*.spec

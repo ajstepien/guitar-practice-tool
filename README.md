@@ -14,6 +14,15 @@ a backing track WAV to play along with (e.g. in AmpliTube's 8-track player).
   choice of guitar tones (clean/overdriven/distortion, etc).
 - Export a WAV backing track, optionally starting from a specific bar.
 
+## Download (no Python required)
+
+A standalone Windows build is available on the
+[Releases page](https://github.com/ajstepien/guitar-practice-tool/releases) --
+download `GuitarPracticeTool-CPU-win64.zip`, extract it anywhere, and run
+`GuitarPracticeTool.exe`. This is a CPU-only build (no GPU/CUDA needed), so
+stem separation is much slower than the GPU setup below -- expect a few
+minutes per song rather than tens of seconds.
+
 ## Setup
 
 Requires **Python 3.10 or 3.11**, **ffmpeg**, and (recommended) an NVIDIA GPU
@@ -86,6 +95,17 @@ pytest -q
 - `guitar_split/` — lead/rhythm guitar split (experimental)
 - `ui/` — PySide6 desktop GUI, including the tab-view (alphaTab) web widget
 - `cli.py` — command-line entry point
+
+## Building the standalone .exe yourself
+
+```powershell
+pip install pyinstaller
+pyinstaller --name GuitarPracticeTool --onedir --noconsole --noupx --add-data "ui/tab_view;ui/tab_view" launch_gui.py
+```
+
+The build needs a **CPU-only** torch/torchaudio install (see above) in
+whichever environment runs PyInstaller, or the result will try to pull in
+CUDA. Output lands in `dist/GuitarPracticeTool/`.
 
 ## Third-party assets
 
