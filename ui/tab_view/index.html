@@ -1,0 +1,743 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Tab sync</title>
+<style>
+  /* Matches ui/theme.py's dark palette (panel = #202224, text = #e7e8ea) --
+     kept in sync by hand since this is a separate web page Qt's stylesheet
+     can't reach into. */
+  html, body { margin: 0; padding: 0; background: #202224; }
+  #alphaTab { background: #202224; color: #e7e8ea; }
+  /* alphaTab ships no default cursor CSS -- these classes are ours to style.
+     at-cursor-bar highlights the WHOLE current measure by default (a yellow
+     tint); the user asked to remove it outright now that #customCursor's own
+     green capsule already marks the current position -- the bar tint was
+     redundant with it, not an extra cue. */
+  .at-cursor-bar { background: transparent; }
+  /* alphaTab's own click-and-drag loop-range selection (enabled by default
+     via settings.player.enablePlaybackRangeSelection) draws this element to
+     show what's currently selected -- shipped with no default styling, same
+     as the cursor elements above, so it's invisible until given one.
+     Songsterr-style: a visible highlighted band over the selected range. */
+  .at-selection { background: rgba(35, 140, 53, 0.22); pointer-events: none; }
+  /* A thin 3px line read as "barely visible". Just widening this element's
+     CSS `width` does nothing -- confirmed by inspecting the live rendered
+     style -- because alphaTab positions it every frame with an inline
+     `transform: translate(...) scale(0.01, 1.397) ...`; that scale.x=0.01
+     is a fixed design constant (a 300px base box squashed down to its real
+     3px width) completely independent of this stylesheet, so any `width`
+     set here gets squashed right along with it. Drawing the visible shape
+     on a ::after pseudo-element instead, counter-scaled by the exact
+     inverse (100, 1/1.397), cancels that squash out so the declared size
+     below renders at its literal pixel size -- a real oval, not a hairline. */
+  /* Songsterr-style: a tall rounded-outline capsule spanning the full
+     string block at the current beat, not a filled dot -- so the fret
+     numbers inside stay readable. Only the X axis is counter-scaled here
+     (by the same exact inverse as before); the Y axis is deliberately left
+     alone so this inherits the parent's own natural vertical span (its
+     scale.y already stretches a 100px box to the full 6-string height --
+     that's what the *original*, unfixed cursor was already spanning
+     correctly; the earlier dot design didn't need that span, this one does). */
+  /* alphaTab's native beat cursor only moves between actual Beat objects in
+     the score -- for a bar notated as a single whole-bar rest (one Beat
+     covering all 4 beats, confirmed via the score model: one Beat with
+     playbackDuration spanning the entire bar), that means the cursor sits
+     wherever that ONE rest glyph is drawn -- not necessarily a bar's left
+     edge -- for that bar's *entire* duration, which read as "starts on beat
+     2, lined up on the rest symbol, not the start of the measure". Hidden
+     here; a custom cursor (#customCursor, positioned in JS from
+     api.boundsLookup bar bounds + our own bar-relative time fraction) draws
+     an actual smooth, time-accurate per-beat sweep instead, independent of
+     how many real notes a bar happens to contain. */
+  .at-cursor-beat { display: none; }
+  #customCursor {
+    position: absolute;
+    width: 26px;
+    box-sizing: border-box;
+    border: 3px solid #35b84a;
+    border-radius: 13px;
+    background: rgba(35, 140, 53, 0.12);
+    pointer-events: none;
+    display: none;
+  }
+  /* Used to brighten the currently-sounding note to white against a muted
+     default ink -- now that mainGlyphColor itself is white (user: "just make
+     the fret numbers white"), that would be a no-op, so this instead
+     recolors the playing note to the same green accent as the cursor
+     capsule, keeping it visually distinct from the rest of the notation. */
+  .at-highlight * { fill: #35b84a !important; stroke: #35b84a !important; }
+  #placeholder { font-family: sans-serif; color: #9a9ea3; padding: 24px; }
+</style>
+</head>
+<body>
+<div id="placeholder">Load a Guitar Pro tab file to see it here.</div>
+<div id="alphaTab"></div>
+
+<script src="alphaTab.min.js"></script>
+<script>
+// -- Dark/light mode, kept in sync with the app's own Theme setting (see
+// ui/app.py::_on_theme_changed / ui/theme.py) -- this is a separate web
+// page, so Qt's stylesheet can't reach it; Python calls window.setDarkMode
+// whenever the Theme combo changes. alphaTab's own ink/line colors default
+// to black-on-white -- settings.fillFromJson accepts plain hex strings
+// directly (confirmed from alphaTab's Color.fromJson source), so no need to
+// construct Color objects by hand.
+//
+// These dark-mode values are deliberately modeled on Songsterr's own tab
+// view (inspected live via its rendered SVG -- songsterr.com's tab page
+// draws fret numbers/lines as plain SVG text/path elements with explicit
+// fill/stroke colors, readable directly from the DOM): a muted mid-gray for
+// notation ink rather than near-white, and noticeably lighter/more visible
+// string lines than our previous values, to match that same understated
+// grayscale look instead of a high-contrast black-and-white one.
+const DARK_RESOURCES = {
+  // Re-measured directly from songsterr.com's live rendered SVG (getComputedStyle
+  // on its actual <text>/<path> elements, not estimated by eye) -- the previous
+  // pass's mainGlyphColor (#a8a8ac) read noticeably brighter/washed-out next to
+  // the real site, whose fret numbers and string lines both sample to the same
+  // muted ~#6d6d6d, not a lighter gray.
+  mainGlyphColor: '#ffffff',         // fret numbers, noteheads -- user: "just make the fret numbers white"
+                                     // (after #6d6d6d, then #9a9a9a, still read as too dim against the dark bg)
+  secondaryGlyphColor: '#696969b4', // ties, secondary glyphs (semi-transparent) -- Songsterr's tuning-label text ~#696969
+  staffLineColor: '#6d6d6d',        // the tab's string lines -- sampled from Songsterr's own <path> stroke
+  barSeparatorColor: '#6d6d6d',     // bar divider lines, matched to the string lines
+  scoreInfoColor: '#9a9a9a',        // tempo marking / section text -- Songsterr's chord/tempo/annotation text color
+  // alphaTab's own default is a bright red (200,0,0) -- fine on sheet music
+  // meant to be scanned at a glance, but it read as a jarring, un-Songsterr-like
+  // red accent against this muted dark palette (Songsterr's own bar numbers are
+  // the same plain gray as everything else, not a separate accent color).
+  barNumberColor: '#6d6d6d',
+};
+// alphaTab's own defaults (RenderingResources.ts), spelled out so switching
+// back to "Light" is an exact match, not a guess.
+const LIGHT_RESOURCES = {
+  mainGlyphColor: '#000000',
+  secondaryGlyphColor: '#00000064',
+  staffLineColor: '#a5a5a5',
+  barSeparatorColor: '#222211',
+  scoreInfoColor: '#000000',
+  barNumberColor: '#c80000',
+};
+const DARK_BG = '#1c1d1f'; // re-sampled from songsterr.com's own body background -- was a shade lighter (#202224)
+const LIGHT_BG = '#ffffff';
+let isDarkMode = true; // matches ui/theme.py::DEFAULT_THEME -- reapplied to a freshly (re)built api, see buildApi
+
+window.setDarkMode = function (isDark) {
+  isDarkMode = isDark;
+  const bg = isDark ? DARK_BG : LIGHT_BG;
+  document.body.style.background = bg;
+  const el = document.getElementById('alphaTab');
+  el.style.background = bg;
+  el.style.color = isDark ? '#e7e8ea' : '#000000';
+  api.settings.fillFromJson({ display: { resources: isDark ? DARK_RESOURCES : LIGHT_RESOURCES } });
+  api.updateSettings();
+  api.render();
+};
+
+// -- External media handler: when NOT in tab-audio (MIDI) mode, the real
+// audio player lives in Python (our live stem mixer); this page just reacts
+// to position/play/pause updates fed in from there via
+// window.updateFromAudioMs / window.setPlaying. --
+let syncOffsetMs = 0;   // audio-time (ms) at which the tab's own time-zero lands
+let isPlaying = false;
+// Current playback-speed multiplier baked into the rendered audio (1.0 =
+// unchanged -- see mixer/stretch.py). A real playback position advances
+// `playbackSpeed` tab-seconds per real second once speed != 1.0, so it must
+// be applied before subtracting syncOffsetMs (which stays in the tab's own,
+// unstretched units) -- see updateFromAudioMs below.
+let playbackSpeed = 1.0;
+
+// Click-to-seek and drag-to-loop (Songsterr-style direct interaction with
+// the tab, not just Play/Stop/the seek bar): alphaTab already has both
+// built in -- clicking a note calls the external-media handler's seekTo(ms)
+// with the clicked position in the tab's own timeline, and dragging across
+// notes (settings.player.enablePlaybackRangeSelection, on by default) sets
+// api.playbackRange to the selected {startTick, endTick} and fires
+// playbackRangeChanged -- confirmed empirically in the browser pane (a
+// plain click only calls seekTo with no range; a drag sets both). Since the
+// real audio lives in Python, not here, both are recorded as one-shot
+// "pending" values for Python to poll and act on (same polling pattern as
+// compute_tab_metronome_data, since runJavaScript doesn't push events the
+// other direction) rather than acted on directly here. Only relevant in
+// external-media mode -- in tab-audio (MIDI) mode alphaTab handles its own
+// seeking/looping natively, nothing for Python to poll.
+let pendingSeekGpMs = null;
+let pendingLoopRangeGpMs = null;
+
+// Every actually-played note's own start time (ms, tab's own timeline),
+// sorted ascending -- populated as a side effect of computeTabMetronomeData
+// (same `onsets` data it already built for auto-offset estimation). Used to
+// snap a raw click/drag position to the *nearest note* rather than wherever
+// the mouse happened to land: a plain click resolves to a continuous pixel
+// position inside whatever beat glyph is under it (confirmed empirically --
+// a click square in the middle of a note's glyph came back several hundred
+// ms off from that note's own exact start), and alphaTab's drag-to-select
+// range is just as continuous on its *end* point (confirmed empirically --
+// an end tick landed strictly between two real beat ticks, matching neither)
+// even though its *start* point often coincides with a beat by what looks
+// like coincidence of hit-testing, not real snapping. Songsterr-style
+// loop/seek is "pick a note", not "pick a pixel".
+let noteOnsetsMs = [];
+
+function nearestOnsetMs(ms) {
+  if (noteOnsetsMs.length === 0) return ms;
+  const last = noteOnsetsMs.length - 1;
+  if (ms <= noteOnsetsMs[0]) return noteOnsetsMs[0];
+  if (ms >= noteOnsetsMs[last]) return noteOnsetsMs[last];
+  let lo = 0, hi = last;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (noteOnsetsMs[mid] < ms) lo = mid + 1; else hi = mid;
+  }
+  const after = noteOnsetsMs[lo];
+  const before = noteOnsetsMs[Math.max(0, lo - 1)];
+  return (after - ms) < (ms - before) ? after : before;
+}
+
+function tickToGpMs(tick) {
+  // Mirrors computeTabMetronomeData's own per-bar-snapped tempo mapping
+  // (tempo changes take effect at a bar's first beat, not mid-bar -- see
+  // that function's own comment) so a drag-selected loop boundary always
+  // agrees with where the audible metronome/backing track actually switches
+  // tempo, instead of being a tick off at a tempo-change bar.
+  const masterBars = api.tickCache.masterBars;
+  let barIndex = masterBars.length - 1;
+  for (let i = 0; i < masterBars.length; i++) {
+    if (tick < masterBars[i].end) { barIndex = i; break; }
+  }
+  const mb = masterBars[barIndex];
+  const bar = barTimings[barIndex];
+  if (!bar) return 0;
+  const fraction = mb.end > mb.start ? Math.min(1, Math.max(0, (tick - mb.start) / (mb.end - mb.start))) : 0;
+  return bar.startMs + fraction * (bar.endMs - bar.startMs);
+}
+
+const handler = {
+  get backingTrackDuration() {
+    // Large and constant on purpose: Python (our real live mixer) decides
+    // when playback starts/stops via setPlaying(), not alphaTab's own
+    // end-of-track detection -- a too-small value is what caused the
+    // premature auto-pause/seek-to-0 loop seen while prototyping this.
+    return 24 * 60 * 60 * 1000;
+  },
+  get playbackRate() { return 1.0; },
+  set playbackRate(_v) { },
+  get masterVolume() { return 1.0; },
+  set masterVolume(_v) { },
+  seekTo(timeMs) { pendingSeekGpMs = nearestOnsetMs(timeMs); },
+  play() { },
+  pause() { },
+};
+
+// Bumped on every buildApi() call so a pending retry from an api destroyed
+// mid-wait (see setTabAudioMode) can tell it's been superseded and drop
+// itself instead of touching a dead instance -- can't compare against the
+// module-level `api` binding directly here, since the very first call to
+// buildApi() (constructing the initial `api`) happens before that `let api =
+// ...` assignment finishes (a real TDZ ReferenceError, confirmed live).
+let apiGeneration = 0;
+
+function wireHandlerOncePlayerReady(forApi, myGeneration) {
+  if (myGeneration !== apiGeneration) return; // superseded by a later rebuild -- drop it
+  if (!forApi.player || !forApi.player.output) {
+    setTimeout(() => wireHandlerOncePlayerReady(forApi, myGeneration), 100);
+    return;
+  }
+  forApi.player.output.handler = handler;
+}
+
+// -- Tab-audio (MIDI synth) mode: lets the user hear the tab's own notated
+// pitches, played by alphaTab's built-in synthesizer against a bundled
+// soundfont, instead of the real recorded song -- user: "can we intregrate
+// midi audio for the tabs and have a toggle switch", confirmed as a
+// replace-the-song-audio toggle (not layered on top). alphaTab's player
+// backend is tied to the playerMode it was *constructed* with -- confirmed
+// empirically that flipping settings.player.playerMode on a live instance
+// and calling updateSettings() does NOT swap out its internal player object
+// (api.playerReady/soundFontLoaded stayed wired to the old backend) -- so
+// switching modes destroys and rebuilds the whole AlphaTabApi instance
+// against the same container, instead of trying to reconfigure one in place.
+let tabAudioMode = false;
+let lastLoadedGpUrl = null;
+// GeneralUser GS 2.0.1 (S. Christian Collins, free for any use including
+// commercial -- see generaluser-gs-LICENSE.txt), vendored locally like
+// alphaTab.min.js/Bravura, same as the soundfont it replaces. Switched from
+// alphaTab's own bundled demo soundfont (Sonivox, a compact ~1.3MB GM bank)
+// after the user asked for guitar tones that actually sound distinct --
+// Sonivox's electric-guitar patches (clean/overdriven/distortion) all read
+// as a similarly thin, synthetic buzz; GeneralUser GS's are well regarded
+// specifically for having clearly different, more convincing patches for
+// each, at the cost of a much larger file (~32MB vs ~1.3MB).
+const SOUND_FONT_URL = 'generaluser-gs.sf2';
+
+function buildSettings(mode) {
+  const settings = new alphaTab.Settings();
+  settings.core.fontDirectory = 'font/';
+  // Tab numbers only (no standard notation staff), wrapped to fill the
+  // available width and flow down as new rows rather than one continuous
+  // horizontally-scrolling line (LayoutMode.Page auto-detects the host
+  // element's actual rendered width for the wrap point, so this tracks the
+  // window -- no fixed width needed here).
+  settings.display.layoutMode = alphaTab.LayoutMode.Page;
+  settings.display.staveProfile = alphaTab.StaveProfile.Tab;
+  settings.display.scale = 1.1;
+  // Tab-only (no standard notation staff) leaves duration ambiguous by default
+  // -- confirmed live (user: "is it possible to have the notation... like
+  // showing if its an 8th or 16th note"): with rhythmMode left at its default
+  // `Automatic`, actual played notes got NO stem/beam/flag at all (only rests
+  // did, since a rest glyph always needs *some* duration-indicating shape).
+  // `ShowWithBars` draws one solid bracket/box per beamed group of notes,
+  // matching the user's own Guitar-Pro-style reference screenshot.
+  settings.notation.rhythmMode = alphaTab.TabRhythmMode.ShowWithBars;
+  if (mode === 'synth') {
+    settings.player.playerMode = alphaTab.PlayerMode.EnabledSynthesizer;
+    settings.player.soundFont = SOUND_FONT_URL;
+  } else {
+    settings.player.playerMode = alphaTab.PlayerMode.EnabledExternalMedia;
+  }
+  return settings;
+}
+
+function wireApiEvents(newApi) {
+  newApi.scoreLoaded.on(() => {
+    document.getElementById('placeholder').style.display = 'none';
+    // A fresh api.load() always renders track 0 by default -- fine for a
+    // genuinely new tab (loadGpUrl resets selectedTrackIndex to 0 itself),
+    // but setTabAudioMode's own reload (destroying and rebuilding the whole
+    // api instance to switch player modes) otherwise silently lost whichever
+    // non-default track the user had picked -- confirmed empirically
+    // (selectedTrackIndex stayed e.g. 2 while api.tracks had quietly gone
+    // back to track 0's "Guitar 1"). Re-applying it here covers both paths
+    // with the same one line.
+    if (selectedTrackIndex > 0 && newApi.score && newApi.score.tracks[selectedTrackIndex]) {
+      newApi.renderTracks([newApi.score.tracks[selectedTrackIndex]]);
+    }
+  });
+  if (newApi.settings.player.playerMode === alphaTab.PlayerMode.EnabledSynthesizer) {
+    // Drives the same custom cursor as the external-media path, just from
+    // alphaTab's own playback clock instead of Python-fed audio positions --
+    // positionCustomCursor/animateCustomCursor don't care which one it is.
+    newApi.playerPositionChanged.on(e => {
+      if (!tabAudioMode) return;
+      lastGpMs = e.currentTime;
+      lastGpMsAt = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+    });
+  } else {
+    wireHandlerOncePlayerReady(newApi, apiGeneration);
+    newApi.playbackRangeChanged.on(e => {
+      if (!e.playbackRange) return;
+      pendingLoopRangeGpMs = {
+        startGpMs: nearestOnsetMs(tickToGpMs(e.playbackRange.startTick)),
+        endGpMs: nearestOnsetMs(tickToGpMs(e.playbackRange.endTick)),
+      };
+    });
+  }
+}
+
+function buildApi(mode) {
+  apiGeneration++;
+  const settings = buildSettings(mode);
+  const newApi = new alphaTab.AlphaTabApi(document.getElementById('alphaTab'), settings);
+  wireApiEvents(newApi);
+  return newApi;
+}
+
+let api = buildApi('external');
+window.setDarkMode(true); // matches ui/theme.py::DEFAULT_THEME
+
+window.setTabAudioMode = function (enabled) {
+  if (enabled === tabAudioMode) return;
+  tabAudioMode = enabled;
+  isPlaying = false;
+  hasEnteredContent = false;
+  api.destroy();
+  api = buildApi(enabled ? 'synth' : 'external');
+  window.setDarkMode(isDarkMode);
+  if (lastLoadedGpUrl) {
+    api.load(lastLoadedGpUrl);
+  }
+};
+
+// -- Tab-audio (MIDI) transport, called from Python instead of relying on
+// Python's own mixer -- alphaTab owns its own playback clock entirely in
+// this mode, including its own built-in click-to-seek/drag-to-loop (no
+// pending-request polling needed, unlike external-media mode above).
+window.tabAudioPlay = function () { api.play(); };
+window.tabAudioPause = function () { api.pause(); };
+window.tabAudioStop = function () { api.stop(); };
+window.getTabAudioPositionMs = function () { return api.timePosition || 0; };
+window.getTabAudioDurationMs = function () {
+  return barTimings.length ? barTimings[barTimings.length - 1].endMs : 0;
+};
+window.setTabAudioVolume = function (v) { api.masterVolume = v; };
+
+// One-shot getters Python polls on a timer (see ui/app.py's
+// _tab_interaction_timer) -- each clears the value it returns so a stale
+// request can't be re-applied on the next poll.
+window.getPendingSeekRequestGpMs = function () {
+  const v = pendingSeekGpMs;
+  pendingSeekGpMs = null;
+  return JSON.stringify(v);
+};
+window.getPendingLoopRangeGpMs = function () {
+  const v = pendingLoopRangeGpMs;
+  pendingLoopRangeGpMs = null;
+  return JSON.stringify(v);
+};
+
+// -- Functions called from Python (via page().runJavaScript) --
+
+window.loadGpUrl = function (url) {
+  lastLoadedGpUrl = url;
+  selectedTrackIndex = 0; // a GP file commonly has several instrument tracks
+                          // (guitar/bass/drums/etc) -- alphaTab only ever
+                          // renders/plays whichever one(s) it's told to, and
+                          // defaults to just the first if none are given (see
+                          // selectTrack below) -- reset to that default for
+                          // every newly loaded file rather than carrying over
+                          // whatever track a previous tab happened to have
+                          // selected.
+  api.load(url);
+};
+
+// Guitar Pro files routinely transcribe every instrument in the song as its
+// own track (confirmed on real files: one had 6 -- two guitars, two solo
+// parts, bass, drums; another had 8, including strings/choir/orchestra) --
+// but alphaTab only ever shows/plays whichever track(s) `renderTracks` was
+// last given, defaulting to just the first (user: "are all the instruments
+// in the tab file for the midi?" -- no, confirmed directly against
+// api.score.tracks vs api.tracks on both real files). `window.selectTrack`
+// lets Python switch which single track is current.
+let selectedTrackIndex = 0;
+
+window.selectTrack = function (index) {
+  if (!api.score || !api.score.tracks[index]) return;
+  selectedTrackIndex = index;
+  api.renderTracks([api.score.tracks[index]]);
+};
+
+window.setSyncOffsetMs = function (offsetMs) {
+  syncOffsetMs = offsetMs;
+};
+
+// Bar-by-bar [startMs, endMs) table, in the tab's own timeline, matching
+// the same per-bar tempo used for the metronome grid below (so the visual
+// cursor and the audible click always agree on where a bar is). Populated
+// as a side effect of computeTabMetronomeData() once a tab loads.
+let barTimings = [];
+
+function getCustomCursor() {
+  let el = document.getElementById('customCursor');
+  if (!el) {
+    const host = document.querySelector('.at-cursors') || document.getElementById('alphaTab');
+    el = document.createElement('div');
+    el.id = 'customCursor';
+    host.appendChild(el);
+  }
+  return el;
+}
+
+// positionCustomCursor now runs every animation frame (see animateCustomCursor
+// below) instead of only every ~50ms, so its per-call cost matters far more
+// than it used to -- a full linear scan over every bar plus an
+// api.boundsLookup call, 60 times a second, was a real (if easy-to-miss in a
+// lighter test) source of jank on less powerful rendering paths like an
+// embedded QtWebEngineView. Both the bar lookup and the bounds lookup are
+// cached and only recomputed when gpMs actually leaves the cached bar's
+// range -- normally once per bar (every second or so), not once per frame.
+let cachedBarIndex = -1;
+let cachedBarBounds = null;
+
+function findBarIndexForMs(gpMs) {
+  // Fast path: still inside the cached bar.
+  if (cachedBarIndex >= 0 && cachedBarIndex < barTimings.length) {
+    const cur = barTimings[cachedBarIndex];
+    if (gpMs >= cur.startMs && gpMs < cur.endMs) return cachedBarIndex;
+    // Fast path 2: the common case of having just advanced into the next bar.
+    const next = barTimings[cachedBarIndex + 1];
+    if (next && gpMs >= next.startMs && gpMs < next.endMs) return cachedBarIndex + 1;
+  }
+  // Fallback: a real jump (first call, seek, or loop) -- full linear scan.
+  let barIndex = barTimings.length - 1;
+  for (let i = 0; i < barTimings.length; i++) {
+    if (gpMs < barTimings[i].endMs) {
+      barIndex = i;
+      break;
+    }
+  }
+  return barIndex;
+}
+
+// Also skip the actual DOM writes when the computed position hasn't moved
+// since the last frame -- cheap to check, and makes calling this every
+// frame (even while paused, so the cursor is still drawn correctly before
+// the first Play / right after Stop) cost next to nothing once gpMs stops
+// changing, instead of needing a separate isPlaying branch to avoid it.
+let lastDrawnLeft = null;
+let lastDrawnTop = null;
+let lastDrawnHeight = null;
+
+function positionCustomCursor(gpMs) {
+  if (barTimings.length === 0 || !api.boundsLookup) return;
+  const barIndex = findBarIndexForMs(gpMs);
+  const bar = barTimings[barIndex];
+  let bounds = (barIndex === cachedBarIndex) ? cachedBarBounds : null;
+  if (!bounds) {
+    const mbb = api.boundsLookup.findMasterBarByIndex(barIndex);
+    if (!mbb) return;
+    bounds = mbb.realBounds;
+    cachedBarIndex = barIndex;
+    cachedBarBounds = bounds;
+  }
+  const span = bar.endMs - bar.startMs;
+  const fraction = span > 0 ? Math.min(1, Math.max(0, (gpMs - bar.startMs) / span)) : 0;
+  const x = bounds.x + fraction * bounds.w;
+  const left = x - 13;
+  if (left === lastDrawnLeft && bounds.y === lastDrawnTop && bounds.h === lastDrawnHeight) return;
+  lastDrawnLeft = left;
+  lastDrawnTop = bounds.y;
+  lastDrawnHeight = bounds.h;
+  const el = getCustomCursor();
+  el.style.left = left + 'px';
+  el.style.top = bounds.y + 'px';
+  el.style.height = bounds.h + 'px';
+  el.style.display = 'block';
+}
+
+// The custom cursor's position is only told the truth every ~50ms (the rate
+// Python's QTimer feeds updateFromAudioMs at, or alphaTab's own
+// playerPositionChanged in tab-audio mode), which reads as choppy for a
+// cursor sweeping continuously across a bar -- alphaTab's own native cursor
+// avoids this by animating on its own internal clock between position
+// updates rather than just snapping. We do the same: the position feed only
+// records the latest authoritative (gpMs, wall-clock-time) pair, and a
+// requestAnimationFrame loop (likely 60fps) extrapolates forward from it
+// every frame, so the cursor moves smoothly even though the real position
+// data arrives less often. positionCustomCursor's own clamping
+// (Math.min(1, Math.max(0, ...)) per bar) keeps a brief over-extrapolation
+// harmless -- it just holds at the current bar's right edge until the next
+// real update arrives.
+let lastGpMs = 0;
+let lastGpMsAt = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+// The most recent RAW audioMs value handed in, before any conversion --
+// compared against on the next call so a repeated (stale) reading can be
+// told apart from a genuinely new one. See updateFromAudioMs below.
+let lastRawAudioMs = null;
+
+function animateCustomCursor() {
+  // Always call positionCustomCursor, even while paused/stopped -- that's
+  // what paints the cursor's correct initial position right after a tab
+  // loads and after Stop, before any Play has fed a real position in. This
+  // doesn't reintroduce the per-frame cost the caching above was fixing:
+  // while paused gpMs is frozen, so positionCustomCursor's own
+  // last-drawn-position check (see above) makes every repeat call an
+  // immediate no-op past the first one.
+  const now = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+  // In tab-audio mode, playerPositionChanged already fires often enough
+  // (alphaTab's own clock) that extrapolating further on top would just
+  // overshoot -- only external-media mode (Python feeding ~20Hz) needs it.
+  const gpMs = (isPlaying && !tabAudioMode) ? lastGpMs + (now - lastGpMsAt) * playbackSpeed : lastGpMs;
+  positionCustomCursor(gpMs);
+  requestAnimationFrame(animateCustomCursor);
+}
+requestAnimationFrame(animateCustomCursor);
+
+window.updateFromAudioMs = function (audioMs) {
+  if (tabAudioMode) return; // alphaTab drives its own clock in this mode -- see playerPositionChanged above
+  const gpMs = Math.max(0, audioMs * playbackSpeed - syncOffsetMs);
+  if (api.player && api.player.output && api.player.output.updatePosition) {
+    api.player.output.updatePosition(gpMs);
+  }
+  // QMediaPlayer.position() (polled by Python every 50ms, see
+  // _on_tab_sync_tick) updates in coarser, irregular steps than that poll
+  // rate on this Windows backend -- confirmed empirically: several
+  // consecutive polls return the *identical* ms value, then one poll jumps
+  // forward by more than 50ms worth. Resetting the extrapolation clock
+  // (lastGpMsAt) on every call regardless, including those repeats, made
+  // animateCustomCursor's requestAnimationFrame loop freeze in place for the
+  // repeated-value stretch and then visibly snap forward once a changed
+  // value finally arrived -- this read as jitter, not a smooth sweep. Only
+  // re-anchoring the clock when audioMs has actually changed lets the
+  // extrapolation keep running at its assumed constant rate through the
+  // stale stretch instead, so there's nothing left to snap by the time a
+  // genuinely new reading arrives.
+  if (audioMs !== lastRawAudioMs) {
+    lastRawAudioMs = audioMs;
+    lastGpMs = gpMs;
+    lastGpMsAt = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+  }
+  // alphaTab's own cursor engine apparently animates forward on its own
+  // clock once api.play() is called, regardless of repeated updatePosition
+  // calls holding gpMs at a flat 0 -- confirmed by the user noticing the
+  // cursor creep forward during the count-in even though gpMs itself was
+  // verified correct (clamped at 0) the whole time. Fix: don't call
+  // api.play() until there's actually real content to play (gpMs > 0, i.e.
+  // the count-in has ended) -- updatePosition(0) alone is enough to keep
+  // the cursor pinned at the tab's own start while paused.
+  if (isPlaying && !hasEnteredContent && gpMs > 0) {
+    hasEnteredContent = true;
+    api.play();
+  }
+};
+
+window.setPlaybackSpeed = function (speed) {
+  playbackSpeed = speed;
+};
+
+// Whether alphaTab's own cursor engine has actually been told to play yet
+// for the current playback run. Set false again on every setPlaying(false)
+// (pause/stop), so a fresh Play press re-defers correctly.
+let hasEnteredContent = false;
+
+window.setPlaying = function (playing) {
+  if (tabAudioMode) return; // Python drives this mode's transport via tabAudioPlay/Pause instead
+  if (playing === isPlaying) return;
+  isPlaying = playing;
+  if (!playing) {
+    hasEnteredContent = false;
+    api.pause();
+  }
+  // Starting api.play() is deferred to updateFromAudioMs, once gpMs first
+  // goes positive (the count-in has actually ended) -- see its comment for
+  // why calling it immediately made the cursor visibly creep forward
+  // during the count-in instead of staying put at the tab's own start.
+};
+
+// -- Tab-driven metronome: extract the tab's own tempo-mapped beat grid --
+//
+// alphaTab's tickCache knows the real notated tempo (including tempo
+// changes, e.g. a slow intro then a faster verse) because it's built from
+// the same data the cursor uses. We walk it the same way alphaTab's own
+// MidiTickLookupFindBeatResult.calculateDuration() does internally (ticks
+// -> ms via tempo segments), to get every beat's start time (and whether
+// it's a downbeat) in the tab's own timeline, plus the tempo of the very
+// first bar -- Python uses these to drive the metronome/count-in so it
+// switches tempo exactly when the tab's notation does, rather than
+// assuming one constant BPM for the whole song.
+//
+// (An earlier version tried to auto-find the sync offset by cross-
+// correlating this *beat grid* against the song's detected beats --
+// abandoned: a steady beat grid is periodic, so many wrong shifts score
+// just as well as the right one. `onsets` below instead captures each
+// individual PLAYED note's own start time, rests included -- a real tab's
+// notated rhythm usually isn't isochronous, which is what lets
+// estimate_tab_offset (beats/detect.py) tell the right shift from a wrong
+// one. The Manual offset field, set by ear, remains the fallback/override.)
+const MIDI_QUARTER_TIME = 960;
+
+function ticksToMillis(ticks, tempo) {
+  return (ticks * 60000.0) / (tempo * MIDI_QUARTER_TIME);
+}
+
+function computeTabMetronomeData() {
+  const tickCache = api.tickCache;
+  if (!tickCache || tickCache.masterBars.length === 0) return null;
+
+  const beats = [];   // [ms, isDownbeat] pairs -- the metronome's own grid
+  const onsets = [];  // ms values -- every actually-played (non-rest) note's
+                       // own start time, used only for auto-offset estimation
+                       // (see estimate_tab_offset in beats/detect.py)
+  let accumMs = 0;
+  let firstTempo = null;
+  let currentTempo = 120;
+  const newBarTimings = [];
+
+  const score = api.score;
+  const track = score && score.tracks && (score.tracks[selectedTrackIndex] || score.tracks[0]);
+  const staff = track && track.staves && track.staves[0];
+
+  for (let barIndex = 0; barIndex < tickCache.masterBars.length; barIndex++) {
+    const mb = tickCache.masterBars[barIndex];
+    const numerator = (mb.masterBar && mb.masterBar.timeSignatureNumerator) || 4;
+    const changes = mb.tempoChanges || [];
+    if (changes.length > 0) {
+      currentTempo = changes[changes.length - 1].tempo;
+    }
+    if (firstTempo === null) {
+      firstTempo = currentTempo;
+    }
+
+    // ms elapsed from this bar's start to `targetTick`, walking tempo
+    // changes individually -- used below for `onsets` only (matched against
+    // the song's real audio, where a tempo ramp's precise timing is what's
+    // actually audible). NOT used for the metronome grid any more: a real
+    // file can place its tempo-change tick partway through a bar (confirmed
+    // on Symphony of Destruction -- the ramp lands on beat 3 of a bar, not
+    // its start) while the printed tempo marking is, by notation convention,
+    // always shown at a bar's start -- which is what the metronome should
+    // audibly match, per the user's explicit choice, even though it means
+    // the click can end up a constant amount ahead of the file's own precise
+    // tempo automation for every bar from here on.
+    function msAtTick(targetTick) {
+      let currentTick = mb.start;
+      let tempo = changes.length > 0 ? changes[0].tempo : currentTempo;
+      let ms = 0;
+      for (const change of changes) {
+        if (change.tick <= currentTick) {
+          tempo = change.tempo;
+          continue;
+        }
+        if (change.tick >= targetTick) break;
+        ms += ticksToMillis(change.tick - currentTick, tempo);
+        currentTick = change.tick;
+        tempo = change.tempo;
+      }
+      ms += ticksToMillis(targetTick - currentTick, tempo);
+      return ms;
+    }
+
+    // The metronome grid: one uniform tempo for the whole bar (whichever
+    // tempo is active by the bar's end), so a mid-bar tempo-change tick is
+    // snapped to sound like it took effect right at this bar's first beat.
+    const barDurationMs = ticksToMillis(mb.end - mb.start, currentTempo);
+    newBarTimings.push({ startMs: accumMs, endMs: accumMs + barDurationMs });
+    for (let i = 0; i < numerator; i++) {
+      beats.push([accumMs + i * (barDurationMs / numerator), i === 0]);
+    }
+
+    // Every actually-played note's own start tick (rests skipped) -- this
+    // is the tab's real notated rhythm, not an isochronous grid, which is
+    // what makes auto-offset estimation possible at all. Uses the precise
+    // (unsnapped) tempo map on purpose -- see msAtTick's comment above.
+    const bar = staff && staff.bars[barIndex];
+    if (bar) {
+      for (const voice of bar.voices) {
+        for (const beat of voice.beats) {
+          if (beat.isRest) continue;
+          onsets.push(accumMs + msAtTick(beat.absolutePlaybackStart));
+        }
+      }
+    }
+
+    accumMs += barDurationMs;
+  }
+  onsets.sort((a, b) => a - b);
+  barTimings = newBarTimings;
+  noteOnsetsMs = onsets;
+  const tracks = (score && score.tracks || []).map(t => ({
+    index: t.index,
+    name: t.name || ('Track ' + (t.index + 1)),
+  }));
+  return { beats: beats, firstTempo: firstTempo, onsets: onsets, tracks: tracks, selectedTrackIndex: selectedTrackIndex };
+}
+
+// Plain (non-Promise) poll target: QWebEnginePage.runJavaScript's callback
+// does NOT await a returned Promise (confirmed empirically -- it resolves
+// immediately with an empty result), nor does it reliably convert a
+// returned JS array/object to Python (also confirmed empirically -- it
+// came back empty even once ready) -- so this returns a JSON string, which
+// round-trips through the bridge correctly, and Python polls it on a timer.
+window.getTabMetronomeDataIfReady = function () {
+  try {
+    if (!api.tickCache) return 'NOT_READY';
+    const result = computeTabMetronomeData();
+    if (!result) return 'NOT_READY';
+    return JSON.stringify(result);
+  } catch (e) {
+    return 'ERROR: ' + (e && e.stack ? e.stack : String(e));
+  }
+};
+</script>
+</body>
+</html>

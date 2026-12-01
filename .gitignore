@@ -1,0 +1,15 @@
+# Virtual environment
+.venv/
+
+# Separated stems and exported audio -- large, derived from the user's own
+# copyrighted source material, never meant to be committed.
+cache/
+output/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs from manual test launches
+*.log
