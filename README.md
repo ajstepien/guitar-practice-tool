@@ -4,12 +4,14 @@ Load a song, split it into instrument stems with AI, mute the parts you want to
 play yourself, add a metronome/count-in, sync it to a Guitar Pro tab, and export
 a backing track WAV to play along with (e.g. in AmpliTube's 8-track player).
 
-- Load an MP3.
+- Load an MP3, or paste a YouTube (or other yt-dlp supported site) link to download
+  and use its audio directly.
 - Split it into stems (vocals, drums, bass, guitar, piano, other) using Demucs.
 - Mute whichever stems you want to play live.
 - Metronome with a configurable beat count-in, following the detected tempo or a
   fixed grid.
-- Load a Guitar Pro tab (.gp/.gp3/.gp4/.gp5/.gpx) alongside the song, synced and
+- Load a Guitar Pro tab (.gp/.gp3/.gp4/.gp5/.gpx) alongside the song, or paste a
+  Songsterr tab page link to fetch and convert it to one directly, synced and
   scrolling with playback, with a track picker for multi-instrument tabs and a
   choice of guitar tones (clean/overdriven/distortion, etc). If the tab has real
   tempo changes (e.g. a slow intro into a faster verse), loading it switches the
@@ -66,6 +68,38 @@ python -c "import torch; print(torch.cuda.is_available())"   # True if GPU insta
 ffmpeg -version
 ```
 
+### macOS
+
+No NVIDIA GPU, so stem separation runs on CPU (slower than the Windows/CUDA
+path above, but works). **This path hasn't been run on an actual Mac yet --
+it's a best-effort port (cross-platform code + a Mac-specific requirements
+file), not a verified one.** If something breaks, it's likely either a
+missing Homebrew dependency or an environment quirk this couldn't be tested
+against.
+
+```sh
+# 1. Create and activate a virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 2. Install ffmpeg (if you don't have it already)
+brew install ffmpeg
+
+# 3. Install everything, including torch/torchaudio's plain (CPU/Apple
+#    Silicon MPS) build -- no CUDA index URL needed here.
+pip install -r requirements-mac.txt
+```
+
+Verify:
+
+```sh
+python -c "import torch; print(torch.__version__)"
+ffmpeg -version
+```
+
+Run with `./start.sh` (CLI) or `python -m ui.app` (GUI) in place of the
+`.bat` files above.
+
 ## Usage
 
 ### GUI (recommended)
@@ -103,6 +137,9 @@ pytest -q
 
 ## Project layout
 
+- `download/` — YouTube (yt-dlp) link -> MP3, and Songsterr tab link -> .gp
+  (the network half; the actual conversion runs in ui/tab_view/index.html,
+  which already has alphaTab loaded for tab rendering)
 - `separation/` — Demucs stem separation + caching
 - `beats/` — BPM/beat detection, metronome, count-in
 - `mixer/` — stem muting/summing, WAV export

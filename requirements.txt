@@ -9,3 +9,5 @@ librosa==0.11.0
 click==8.5.0
 pytest==9.2.0
 PySide6==6.12.0
+yt-dlp==2026.11.23
+requests==2.34.2

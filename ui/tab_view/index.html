@@ -323,6 +323,17 @@ function wireApiEvents(newApi) {
       lastGpMs = e.currentTime;
       lastGpMsAt = (typeof performance !== 'undefined') ? performance.now() : Date.now();
     });
+    // playerFinished fires once the whole song has played through; alphaTab
+    // itself doesn't rewind on its own (only stop() does that), but doesn't
+    // pause either -- explicitly pausing here keeps alphaTab's own internal
+    // state in sync with Python's (see _on_tab_audio_position), so a
+    // follow-up Play press is treated as starting fresh rather than a
+    // no-op against a player that still thinks it's playing.
+    newApi.playerFinished.on(() => {
+      if (!tabAudioMode) return;
+      tabAudioFinished = true;
+      api.pause();
+    });
   } else {
     wireHandlerOncePlayerReady(newApi, apiGeneration);
     newApi.playbackRangeChanged.on(e => {
@@ -363,14 +374,30 @@ window.setTabAudioMode = function (enabled) {
 // Python's own mixer -- alphaTab owns its own playback clock entirely in
 // this mode, including its own built-in click-to-seek/drag-to-loop (no
 // pending-request polling needed, unlike external-media mode above).
-window.tabAudioPlay = function () { api.play(); };
+window.tabAudioPlay = function () { tabAudioFinished = false; api.play(); };
 window.tabAudioPause = function () { api.pause(); };
-window.tabAudioStop = function () { api.stop(); };
+window.tabAudioStop = function () { tabAudioFinished = false; api.stop(); };
 window.getTabAudioPositionMs = function () { return api.timePosition || 0; };
 window.getTabAudioDurationMs = function () {
   return barTimings.length ? barTimings[barTimings.length - 1].endMs : 0;
 };
 window.setTabAudioVolume = function (v) { api.masterVolume = v; };
+
+// Set by playerFinished (see wireApiEvents above), cleared by tabAudioPlay/
+// Stop and by this getter itself reading it -- a direct "did alphaTab say
+// it finished" signal instead of comparing api.timePosition's own final
+// value against getTabAudioDurationMs's independently-computed total
+// (the tab-timeline duration above is derived from our own reimplementation
+// of alphaTab's tick-to-ms tempo math, not read from alphaTab itself, so it
+// can land a hair off from where alphaTab's player actually stops -- enough
+// that position_ms >= duration_ms in ui/app.py's _on_tab_audio_position
+// could in principle never go true even once playback has genuinely ended).
+let tabAudioFinished = false;
+window.getTabAudioFinished = function () {
+  const v = tabAudioFinished;
+  tabAudioFinished = false;
+  return v;
+};
 
 // One-shot getters Python polls on a timer (see ui/app.py's
 // _tab_interaction_timer) -- each clears the value it returns so a stale
@@ -427,6 +454,14 @@ window.setSyncOffsetMs = function (offsetMs) {
 // as a side effect of computeTabMetronomeData() once a tab loads.
 let barTimings = [];
 
+// [{ms, x}, ...] sorted ascending, one entry per rendered beat (every beat,
+// rests included, from the currently-selected track's first voice) plus a
+// trailing anchor at the very end of the piece. Used by positionCustomCursor
+// to place the cursor's x -- NOT a uniform time-fraction across each bar's
+// full width (see positionCustomCursor's own comment for why that drifted).
+// Populated alongside barTimings, same lifetime.
+let beatPoints = [];
+
 function getCustomCursor() {
   let el = document.getElementById('customCursor');
   if (!el) {
@@ -448,6 +483,38 @@ function getCustomCursor() {
 // range -- normally once per bar (every second or so), not once per frame.
 let cachedBarIndex = -1;
 let cachedBarBounds = null;
+let cachedBeatIndex = -1;
+
+// Same reasoning as findBarIndexForMs's caching below, for beatPoints.
+function xForMs(gpMs) {
+  if (beatPoints.length === 0) return null;
+  if (gpMs <= beatPoints[0].ms) return beatPoints[0].x;
+  const last = beatPoints[beatPoints.length - 1];
+  if (gpMs >= last.ms) return last.x;
+  if (cachedBeatIndex >= 0 && cachedBeatIndex < beatPoints.length - 1) {
+    const cur = beatPoints[cachedBeatIndex];
+    const next = beatPoints[cachedBeatIndex + 1];
+    if (gpMs >= cur.ms && gpMs <= next.ms) return lerpBeatPoints(cur, next, gpMs);
+    const next2 = beatPoints[cachedBeatIndex + 2];
+    if (next2 && gpMs >= next.ms && gpMs <= next2.ms) {
+      cachedBeatIndex += 1;
+      return lerpBeatPoints(next, next2, gpMs);
+    }
+  }
+  let lo = 0, hi = beatPoints.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (beatPoints[mid].ms <= gpMs) lo = mid; else hi = mid;
+  }
+  cachedBeatIndex = lo;
+  return lerpBeatPoints(beatPoints[lo], beatPoints[hi], gpMs);
+}
+
+function lerpBeatPoints(a, b, ms) {
+  const span = b.ms - a.ms;
+  const fraction = span > 0 ? Math.min(1, Math.max(0, (ms - a.ms) / span)) : 0;
+  return a.x + fraction * (b.x - a.x);
+}
 
 function findBarIndexForMs(gpMs) {
   // Fast path: still inside the cached bar.
@@ -479,9 +546,8 @@ let lastDrawnTop = null;
 let lastDrawnHeight = null;
 
 function positionCustomCursor(gpMs) {
-  if (barTimings.length === 0 || !api.boundsLookup) return;
+  if (barTimings.length === 0 || beatPoints.length === 0 || !api.boundsLookup) return;
   const barIndex = findBarIndexForMs(gpMs);
-  const bar = barTimings[barIndex];
   let bounds = (barIndex === cachedBarIndex) ? cachedBarBounds : null;
   if (!bounds) {
     const mbb = api.boundsLookup.findMasterBarByIndex(barIndex);
@@ -490,9 +556,15 @@ function positionCustomCursor(gpMs) {
     cachedBarIndex = barIndex;
     cachedBarBounds = bounds;
   }
-  const span = bar.endMs - bar.startMs;
-  const fraction = span > 0 ? Math.min(1, Math.max(0, (gpMs - bar.startMs) / span)) : 0;
-  const x = bounds.x + fraction * bounds.w;
+  // x comes from the actual rendered beat positions (see xForMs), not a
+  // uniform time-fraction across the bar's full width -- a bar's notes
+  // aren't spaced on screen in direct proportion to their duration (a bar
+  // with a few long notes vs. one with many short notes renders differently
+  // wide per-beat), so that fraction used to visibly run the cursor ahead of
+  // or behind the actual notes within a bar even while the overall tempo
+  // tracking was correct.
+  const x = xForMs(gpMs);
+  if (x === null) return;
   const left = x - 13;
   if (left === lastDrawnLeft && bounds.y === lastDrawnTop && bounds.h === lastDrawnHeight) return;
   lastDrawnLeft = left;
@@ -642,6 +714,11 @@ function computeTabMetronomeData() {
   let firstTempo = null;
   let currentTempo = 120;
   const newBarTimings = [];
+  // One {ms, x} per rendered beat of the selected track's first voice (rests
+  // included -- the cursor still has to pass through them at the right
+  // place) -- see positionCustomCursor/xForMs for why this replaces a
+  // uniform time-fraction across each bar's width.
+  const newBeatPoints = [];
 
   const score = api.score;
   const track = score && score.tracks && (score.tracks[selectedTrackIndex] || score.tracks[0]);
@@ -708,12 +785,35 @@ function computeTabMetronomeData() {
           onsets.push(accumMs + msAtTick(beat.absolutePlaybackStart));
         }
       }
+      // First voice only, rests included -- matches what's actually drawn
+      // as the single moving line of beats on screen (alphaTab's own native
+      // cursor, in the engine code it never exposes to us, walks the same
+      // one voice the same way).
+      const primaryVoice = bar.voices[0];
+      if (primaryVoice && api.boundsLookup) {
+        for (const beat of primaryVoice.beats) {
+          const bb = api.boundsLookup.findBeat(beat);
+          if (!bb) continue;
+          const x = (bb.onNotesX != null) ? bb.onNotesX : bb.realBounds.x;
+          newBeatPoints.push({ ms: accumMs + msAtTick(beat.absolutePlaybackStart), x: x });
+        }
+      }
     }
 
     accumMs += barDurationMs;
   }
+  // Trailing anchor at the very end of the piece, so the last bar's final
+  // beat doesn't leave xForMs extrapolating past the last real data point --
+  // it clamps to this instead (see xForMs's own end clamp).
+  if (newBeatPoints.length > 0) {
+    const lastMbb = api.boundsLookup && api.boundsLookup.findMasterBarByIndex(tickCache.masterBars.length - 1);
+    if (lastMbb) {
+      newBeatPoints.push({ ms: accumMs, x: lastMbb.realBounds.x + lastMbb.realBounds.w });
+    }
+  }
   onsets.sort((a, b) => a - b);
   barTimings = newBarTimings;
+  beatPoints = newBeatPoints;
   noteOnsetsMs = onsets;
   const tracks = (score && score.tracks || []).map(t => ({
     index: t.index,
@@ -721,6 +821,452 @@ function computeTabMetronomeData() {
   }));
   return { beats: beats, firstTempo: firstTempo, onsets: onsets, tracks: tracks, selectedTrackIndex: selectedTrackIndex };
 }
+
+// -- Songsterr tab -> Guitar Pro (.gp) --------------------------------
+//
+// Ported from github.com/Metaphysics0/songsterr-downloader (MIT license),
+// which reverse-engineered Songsterr's own revision-JSON format and how to
+// turn it into an alphaTab score. Python (download/songsterr.py) only does
+// the networking -- fetching the tab's metadata and each track's revision
+// JSON from Songsterr -- and hands the raw JSON here, because the actual
+// conversion needs alphaTab's own Score/Beat/Note model and its Gp7Exporter,
+// both already loaded in this page for tab rendering, with no Python
+// equivalent to build them from scratch.
+//
+// Deliberately NOT ported: the upstream project's three post-export GP7
+// binary patches (restoring <Fret>/<Midi> on percussion notes, fixing
+// harmonic pitch, and swapping in Guitar-Pro-style RSE instrument sounds)
+// and its MIDI export path. Those exist so the exported file opens
+// correctly in *real* Guitar Pro or MuseScore -- this app only needs the
+// file to load back into this same alphaTab-based tab view, which doesn't
+// need any of the three. Can be added later if a user wants to open these
+// in actual Guitar Pro software and finds drum notation/harmonics/tone off.
+
+const songsterrVelocityToDynamic = {
+  ppp: alphaTab.model.DynamicValue.PPP, pp: alphaTab.model.DynamicValue.PP,
+  p: alphaTab.model.DynamicValue.P, mp: alphaTab.model.DynamicValue.MP,
+  mf: alphaTab.model.DynamicValue.MF, f: alphaTab.model.DynamicValue.F,
+  ff: alphaTab.model.DynamicValue.FF, fff: alphaTab.model.DynamicValue.FFF,
+};
+const songsterrHarmonicType = {
+  natural: alphaTab.model.HarmonicType.Natural, artificial: alphaTab.model.HarmonicType.Artificial,
+  pinch: alphaTab.model.HarmonicType.Pinch, tap: alphaTab.model.HarmonicType.Tap,
+  semi: alphaTab.model.HarmonicType.Semi, feedback: alphaTab.model.HarmonicType.Feedback,
+};
+
+function songsterrTupletRatio(tuplet) {
+  switch (tuplet) {
+    case 3: return [3, 2]; case 5: return [5, 4]; case 6: return [6, 4]; case 7: return [7, 4];
+    case 9: return [9, 8]; case 10: return [10, 8]; case 12: return [12, 8];
+    default:
+      if (tuplet > 1) {
+        const denominator = Math.pow(2, Math.floor(Math.log2(tuplet)));
+        return [tuplet, denominator];
+      }
+      return [1, 1];
+  }
+}
+
+const songsterrBaseDurations = [
+  alphaTab.model.Duration.Whole, alphaTab.model.Duration.Half, alphaTab.model.Duration.Quarter,
+  alphaTab.model.Duration.Eighth, alphaTab.model.Duration.Sixteenth,
+  alphaTab.model.Duration.ThirtySecond, alphaTab.model.Duration.SixtyFourth,
+];
+
+function songsterrMapDuration(duration) {
+  if (!duration || !duration[0] || !duration[1]) {
+    return { duration: alphaTab.model.Duration.Quarter, dots: 0, isApproximate: true };
+  }
+  const targetValue = duration[0] / duration[1];
+  let bestDuration = alphaTab.model.Duration.Quarter, bestDots = 0, bestDelta = Infinity;
+  for (const candidate of songsterrBaseDurations) {
+    const baseValue = 1 / Number(candidate);
+    for (const dots of [0, 1, 2]) {
+      const dottedValue = baseValue + (dots >= 1 ? baseValue / 2 : 0) + (dots >= 2 ? baseValue / 4 : 0);
+      const delta = Math.abs(dottedValue - targetValue);
+      if (delta < bestDelta) { bestDelta = delta; bestDuration = candidate; bestDots = dots; }
+    }
+  }
+  return { duration: bestDuration, dots: bestDots, isApproximate: bestDelta > 0.000001 };
+}
+
+function songsterrMapInstrument(instrumentId) {
+  if (instrumentId === 1024) return { program: 0, isPercussion: true };
+  const program = (typeof instrumentId === 'number') ? Math.min(Math.max(instrumentId, 0), 127) : 24;
+  return { program: program, isPercussion: false };
+}
+
+// MIDI note number -> index in alphaTab's own default percussion
+// articulation list (GP7 references drum sounds by index, not MIDI note).
+// MUST be built before any other score is under construction elsewhere on
+// this page -- it does a full export/import round-trip through alphaTab,
+// and doing that mid-build corrupts whatever score is in progress (bars
+// come out with duplicated, silent voices). Harmless here since nothing
+// else on this page builds a score outside this conversion.
+let songsterrPercussionIndexMap = null;
+function songsterrEnsurePercussionIndexMap() {
+  if (songsterrPercussionIndexMap) return songsterrPercussionIndexMap;
+  const score = new alphaTab.model.Score();
+  const mb = new alphaTab.model.MasterBar();
+  score.addMasterBar(mb);
+  const track = new alphaTab.model.Track();
+  track.playbackInfo.primaryChannel = 9;
+  track.playbackInfo.secondaryChannel = 9;
+  const staff = new alphaTab.model.Staff();
+  staff.isPercussion = true;
+  track.addStaff(staff);
+  const bar = new alphaTab.model.Bar();
+  const voice = new alphaTab.model.Voice();
+  const beat = new alphaTab.model.Beat();
+  beat.isEmpty = true;
+  voice.addBeat(beat);
+  bar.addVoice(voice);
+  staff.addBar(bar);
+  score.addTrack(track);
+  const settings = new alphaTab.Settings();
+  score.finish(settings);
+  const data = new alphaTab.exporter.Gp7Exporter().export(score, settings);
+  const reimported = alphaTab.importer.ScoreLoader.loadScoreFromBytes(data, settings);
+  const map = new Map();
+  const articulations = reimported.tracks[0].percussionArticulations;
+  for (let i = 0; i < articulations.length; i++) {
+    if (!map.has(articulations[i].id)) map.set(articulations[i].id, i);
+  }
+  songsterrPercussionIndexMap = map;
+  return map;
+}
+function songsterrPercussionArticulationIndex(midiNote) {
+  const found = songsterrEnsurePercussionIndexMap().get(midiNote);
+  return found === undefined ? midiNote : found;
+}
+
+function songsterrValidSignature(signature) {
+  if (!Array.isArray(signature) || signature.length !== 2) return null;
+  if (!signature[0] || !signature[1]) return null;
+  return signature;
+}
+
+function songsterrMarkerText(marker) {
+  if (typeof marker === 'string') return marker;
+  if (marker && typeof marker === 'object' && typeof marker.text === 'string') return marker.text;
+  return '';
+}
+
+function songsterrBuildMasterBars(score, masterTrack) {
+  let num = 4, den = 4;
+  const masterBarCount = Math.max(1, (masterTrack && masterTrack.measures && masterTrack.measures.length) || 0);
+  for (let index = 0; index < masterBarCount; index++) {
+    const measure = masterTrack && masterTrack.measures && masterTrack.measures[index];
+    const signature = songsterrValidSignature(measure && measure.signature);
+    if (signature) { num = signature[0]; den = signature[1]; }
+    const masterBar = new alphaTab.model.MasterBar();
+    masterBar.timeSignatureNumerator = num;
+    masterBar.timeSignatureDenominator = den;
+    if (measure && measure.marker) {
+      const section = new alphaTab.model.Section();
+      const text = songsterrMarkerText(measure.marker);
+      section.marker = text;
+      section.text = text;
+      masterBar.section = section;
+    }
+    if (measure && measure.repeatStart) masterBar.isRepeatStart = true;
+    // Songsterr names the play-count field `repeat` (drawn as "3x"), not
+    // `repeatCount` -- both are accepted here in case that ever changes back.
+    const repeatCount = typeof (measure && measure.repeat) === 'number' ? measure.repeat
+      : typeof (measure && measure.repeatCount) === 'number' ? measure.repeatCount : 0;
+    if (repeatCount > 0) masterBar.repeatCount = repeatCount;
+    // `alternateEnding` arrives as an array of ending numbers ([1],[2],[1,2]);
+    // alphaTab expects a bitmask where bit n-1 = ending n.
+    const alternateEnding = measure && measure.alternateEnding;
+    let alternateMask = 0;
+    if (Array.isArray(alternateEnding)) {
+      for (const n of alternateEnding) {
+        if (typeof n === 'number' && n >= 1 && n <= 8) alternateMask |= 1 << (n - 1);
+      }
+    } else if (typeof alternateEnding === 'number' && alternateEnding > 0) {
+      alternateMask = alternateEnding;
+    }
+    if (alternateMask) masterBar.alternateEndings = alternateMask;
+    if (measure && measure.doubleBarline) masterBar.isDoubleBar = true;
+    score.addMasterBar(masterBar);
+  }
+  const tempoPoints = (masterTrack && masterTrack.automations && masterTrack.automations.tempo) || [];
+  for (const point of (Array.isArray(tempoPoints) ? tempoPoints : [])) {
+    const masterBar = score.masterBars[point.measure];
+    if (!masterBar) continue;
+    // alphaTab reference index 2 = quarter note (x1.0) -- Songsterr's BPM is
+    // always in quarter-note beats.
+    const tempoReference = 2;
+    const ratioPosition = point.position > 0 ? Math.max(0, Math.min(1, point.position / (point.type || 4))) : 0;
+    masterBar.tempoAutomations.push(
+      alphaTab.model.Automation.buildTempoAutomation(false, ratioPosition, point.bpm, tempoReference, true)
+    );
+  }
+  return masterBarCount;
+}
+
+function songsterrFillWithRestBeats(voice, masterBar) {
+  const denominator = masterBar.timeSignatureDenominator || 4;
+  const numerator = masterBar.timeSignatureNumerator || 4;
+  const mapped = songsterrMapDuration([1, denominator]);
+  for (let i = 0; i < numerator; i++) {
+    const restBeat = new alphaTab.model.Beat();
+    restBeat.isEmpty = true;
+    restBeat.duration = mapped.duration;
+    restBeat.dots = mapped.dots;
+    voice.addBeat(restBeat);
+  }
+}
+
+function songsterrMapSlide(note, slide) {
+  const s = slide.toLowerCase();
+  if (s === 'shift') { note.slideOutType = alphaTab.model.SlideOutType.Shift; return; }
+  if (s === 'legato') { note.slideOutType = alphaTab.model.SlideOutType.Legato; return; }
+  if (s === 'into_from_below' || s === 'below') { note.slideInType = alphaTab.model.SlideInType.IntoFromBelow; return; }
+  if (s === 'into_from_above') { note.slideInType = alphaTab.model.SlideInType.IntoFromAbove; return; }
+  if (s === 'out_up') { note.slideOutType = alphaTab.model.SlideOutType.OutUp; return; }
+  if (s === 'out_down' || s === 'downwards') { note.slideOutType = alphaTab.model.SlideOutType.OutDown; return; }
+}
+
+function songsterrMapHarmonic(note, noteData) {
+  const mapped = songsterrHarmonicType[noteData.harmonic.toLowerCase()];
+  if (typeof mapped === 'number') {
+    note.harmonicType = mapped;
+    if (typeof noteData.harmonicFret === 'number') note.harmonicValue = noteData.harmonicFret;
+  }
+}
+
+function songsterrMapBend(note, bend) {
+  const points = bend && bend.points;
+  if (!points || points.length === 0) return;
+  const toVal = (tone) => Math.round(tone / 25);
+  const firstTone = points[0].tone;
+  if (firstTone > 0) {
+    const firstVal = toVal(firstTone);
+    const lastPoint = points[points.length - 1];
+    const destVal = toVal(lastPoint.tone);
+    const maxTone = Math.max(...points.map((p) => p.tone));
+    if (maxTone > firstTone) {
+      note.bendType = alphaTab.model.BendType.PrebendBend;
+      note.addBendPoint(new alphaTab.model.BendPoint(0, firstVal));
+      note.addBendPoint(new alphaTab.model.BendPoint(60, toVal(maxTone)));
+    } else if (lastPoint.tone < firstTone) {
+      note.bendType = alphaTab.model.BendType.PrebendRelease;
+      note.addBendPoint(new alphaTab.model.BendPoint(0, firstVal));
+      note.addBendPoint(new alphaTab.model.BendPoint(60, destVal));
+    } else {
+      note.bendType = alphaTab.model.BendType.Prebend;
+      note.addBendPoint(new alphaTab.model.BendPoint(0, firstVal));
+      note.addBendPoint(new alphaTab.model.BendPoint(60, destVal));
+    }
+    return;
+  }
+  note.bendType = alphaTab.model.BendType.Custom;
+  let pointsToUse = points;
+  if (points.length > 4) {
+    let maxTone = 0, peakIdx = 0;
+    for (let i = 0; i < points.length; i++) {
+      if (points[i].tone >= maxTone) { maxTone = points[i].tone; peakIdx = i; }
+    }
+    pointsToUse = (peakIdx === 0 || peakIdx === points.length - 1)
+      ? [points[0], points[points.length - 1]]
+      : [points[0], points[peakIdx], points[points.length - 1]];
+  }
+  for (const point of pointsToUse) {
+    note.addBendPoint(new alphaTab.model.BendPoint(Math.round(point.position), toVal(point.tone)));
+  }
+}
+
+function songsterrMapNote(noteData, beatData, isPercussion, numStrings) {
+  const note = new alphaTab.model.Note();
+  // Songsterr: string 0 = highest pitch. alphaTab: string 1 = lowest pitch.
+  note.string = isPercussion ? -1 : numStrings - (noteData.string || 0);
+  note.fret = noteData.fret || 0;
+  if (isPercussion) note.percussionArticulation = songsterrPercussionArticulationIndex(noteData.fret || 0);
+  if (noteData.tie) note.isTieDestination = true;
+  if (noteData.dead) note.isDead = true;
+  if (noteData.ghost) note.isGhost = true;
+  if (noteData.hp) note.isHammerPullOrigin = true;
+  if (noteData.staccato) note.isStaccato = true;
+  if (noteData.accentuated) note.accentuated = alphaTab.model.AccentuationType.Normal;
+  if (beatData.palmMute) note.isPalmMute = true;
+  if (noteData.wideVibrato) note.vibrato = alphaTab.model.VibratoType.Wide;
+  else if (noteData.vibrato) note.vibrato = alphaTab.model.VibratoType.Slight;
+  if (typeof noteData.slide === 'string') songsterrMapSlide(note, noteData.slide);
+  if (typeof noteData.harmonic === 'string') songsterrMapHarmonic(note, noteData);
+  if (noteData.bend && noteData.bend.points && noteData.bend.points.length > 0) songsterrMapBend(note, noteData.bend);
+  return note;
+}
+
+function songsterrMapBeat(beatData, isPercussion, numStrings) {
+  const beat = new alphaTab.model.Beat();
+  if (beatData.rest) beat.isEmpty = true;
+  const mappedDuration = songsterrMapDuration(beatData.duration);
+  beat.duration = mappedDuration.duration;
+  beat.dots = (typeof beatData.dots === 'number') ? beatData.dots : mappedDuration.dots;
+  const rawText = beatData.text;
+  const textStr = (typeof rawText === 'string') ? rawText : (rawText && rawText.text);
+  beat.text = textStr || null;
+  // Grace notes must not consume bar duration, or the exported bar's beats
+  // sum past its time signature.
+  if (typeof beatData.graceNote === 'string') {
+    const gn = beatData.graceNote.toLowerCase();
+    if (gn === 'beforebeat') beat.graceType = alphaTab.model.GraceType.BeforeBeat;
+    else if (gn === 'onbeat') beat.graceType = alphaTab.model.GraceType.OnBeat;
+  }
+  if (typeof beatData.tuplet === 'number' && beatData.tuplet > 1) {
+    const ratio = songsterrTupletRatio(beatData.tuplet);
+    beat.tupletNumerator = ratio[0];
+    beat.tupletDenominator = ratio[1];
+    // Tuplets modify the base duration -- use the `type` field, not the
+    // fractional `duration` field, for the base note value.
+    if (typeof beatData.type === 'number' && beatData.type > 0) {
+      const baseDuration = songsterrMapDuration([1, beatData.type]);
+      beat.duration = baseDuration.duration;
+      beat.dots = (typeof beatData.dots === 'number') ? beatData.dots : 0;
+    }
+  }
+  if (typeof beatData.velocity === 'string') {
+    const mapped = songsterrVelocityToDynamic[beatData.velocity.toLowerCase()];
+    if (typeof mapped === 'number') beat.dynamics = mapped;
+  }
+  if (typeof beatData.pickStroke === 'string') {
+    const ps = beatData.pickStroke.toLowerCase();
+    if (ps === 'down') beat.pickStroke = alphaTab.model.PickStroke.Down;
+    else if (ps === 'up') beat.pickStroke = alphaTab.model.PickStroke.Up;
+  }
+  if (beatData.wideVibrato || beatData.vibratoWithTremoloBar) beat.vibrato = alphaTab.model.VibratoType.Wide;
+  else if (beatData.vibrato) beat.vibrato = alphaTab.model.VibratoType.Slight;
+  const notes = beatData.notes || [];
+  for (const noteData of notes) {
+    if (noteData.rest) continue;
+    beat.addNote(songsterrMapNote(noteData, beatData, isPercussion, numStrings));
+  }
+  return beat;
+}
+
+function songsterrFillVoice(voice, sourceVoice, masterBar, isPercussion, numStrings) {
+  const beats = (sourceVoice && sourceVoice.beats) || [];
+  if (beats.length === 0 || (sourceVoice && sourceVoice.rest)) {
+    songsterrFillWithRestBeats(voice, masterBar);
+    return;
+  }
+  for (const beatData of beats) {
+    voice.addBeat(songsterrMapBeat(beatData, isPercussion, numStrings));
+  }
+  if (voice.beats.length === 0) songsterrFillWithRestBeats(voice, masterBar);
+}
+
+function songsterrBuildTrack(score, entry, masterBarCount, channel) {
+  const trackMeta = entry.trackMeta, revision = entry.revision || {};
+  const playback = songsterrMapInstrument((trackMeta && trackMeta.instrumentId) ?? revision.instrumentId);
+  const track = new alphaTab.model.Track();
+  track.name = (trackMeta && (trackMeta.title || trackMeta.name)) || revision.name || 'Track';
+  track.shortName = track.name.slice(0, 20);
+  track.playbackInfo.program = playback.program;
+  track.playbackInfo.primaryChannel = channel;
+  track.playbackInfo.secondaryChannel = channel;
+
+  const staff = new alphaTab.model.Staff();
+  const tuning = revision.tuning || (trackMeta && trackMeta.tuning);
+  if (Array.isArray(tuning) && tuning.length > 0) {
+    staff.stringTuning = new alphaTab.model.Tuning('Custom', tuning, false);
+  }
+  const isPercussion = playback.isPercussion || !!(trackMeta && trackMeta.isDrums);
+  staff.isPercussion = isPercussion;
+  const numStrings = Array.isArray(tuning) ? tuning.length : 6;
+
+  // alphaTab expects every bar in a staff to have the same voice count.
+  let maxVoiceCount = 1;
+  for (let i = 0; i < masterBarCount; i++) {
+    const m = revision.measures && revision.measures[i];
+    maxVoiceCount = Math.max(maxVoiceCount, (m && m.voices && m.voices.length) || 0);
+  }
+
+  for (let measureIndex = 0; measureIndex < masterBarCount; measureIndex++) {
+    const bar = new alphaTab.model.Bar();
+    const measure = revision.measures && revision.measures[measureIndex];
+    const voiceCount = (measure && measure.voices && measure.voices.length) || 0;
+    if (voiceCount === 0) {
+      const voice = new alphaTab.model.Voice();
+      songsterrFillWithRestBeats(voice, score.masterBars[measureIndex]);
+      bar.addVoice(voice);
+    } else {
+      for (let voiceIndex = 0; voiceIndex < voiceCount; voiceIndex++) {
+        const voice = new alphaTab.model.Voice();
+        songsterrFillVoice(voice, measure.voices[voiceIndex], score.masterBars[measureIndex], isPercussion, numStrings);
+        bar.addVoice(voice);
+      }
+    }
+    for (let v = bar.voices.length; v < maxVoiceCount; v++) {
+      const restVoice = new alphaTab.model.Voice();
+      songsterrFillWithRestBeats(restVoice, score.masterBars[measureIndex]);
+      bar.addVoice(restVoice);
+    }
+    staff.addBar(bar);
+  }
+  track.addStaff(staff);
+  score.addTrack(track);
+}
+
+function songsterrBuildScore(payload) {
+  const meta = payload.meta;
+  const revisions = payload.revisions || [];
+
+  // Must happen before any model objects exist -- see
+  // songsterrEnsurePercussionIndexMap's own comment.
+  songsterrEnsurePercussionIndexMap();
+
+  const score = new alphaTab.model.Score();
+  score.title = meta.title || '';
+  score.artist = meta.artist || '';
+  score.tab = 'Guitar Practice Tool (Songsterr import)';
+
+  const masterTrack = revisions.reduce((longest, current) => {
+    const a = (current.revision && current.revision.measures && current.revision.measures.length) || 0;
+    const b = (longest && longest.revision && longest.revision.measures && longest.revision.measures.length) || 0;
+    return a > b ? current : longest;
+  }, null);
+  const masterBarCount = songsterrBuildMasterBars(score, masterTrack && masterTrack.revision);
+
+  let nextChannel = 0;
+  for (const entry of revisions) {
+    const instrumentId = (entry.trackMeta && entry.trackMeta.instrumentId) ?? (entry.revision && entry.revision.instrumentId);
+    const isPercussion = instrumentId === 1024 || !!(entry.trackMeta && entry.trackMeta.isDrums);
+    let channel;
+    if (isPercussion) {
+      channel = 9;
+    } else {
+      if (nextChannel === 9) nextChannel++;
+      channel = nextChannel;
+      nextChannel++;
+    }
+    songsterrBuildTrack(score, entry, masterBarCount, channel);
+  }
+
+  const settings = new alphaTab.Settings();
+  score.finish(settings);
+  return { score: score, settings: settings };
+}
+
+// Called from Python (download/songsterr.py fetched the data; see its own
+// module docstring) with `{"meta": ..., "revisions": [...]}` JSON. Returns a
+// JSON string -- `{"base64": "..."}` on success, `{"error": "..."}` on
+// failure -- since runJavaScript's callback can't be trusted to deliver a
+// raw object or an unencoded binary buffer across the Python/JS bridge (see
+// getTabMetronomeDataIfReady's own comment on the same limitation).
+window.convertSongsterrToGp7 = function (payloadJson) {
+  try {
+    const payload = JSON.parse(payloadJson);
+    const built = songsterrBuildScore(payload);
+    const data = new alphaTab.exporter.Gp7Exporter().export(built.score, built.settings);
+    let binary = '';
+    for (let i = 0; i < data.length; i++) binary += String.fromCharCode(data[i]);
+    return JSON.stringify({ base64: btoa(binary) });
+  } catch (e) {
+    return JSON.stringify({ error: (e && e.stack) ? e.stack : String(e) });
+  }
+};
 
 // Plain (non-Promise) poll target: QWebEnginePage.runJavaScript's callback
 // does NOT await a returned Promise (confirmed empirically -- it resolves
@@ -730,7 +1276,12 @@ function computeTabMetronomeData() {
 // round-trips through the bridge correctly, and Python polls it on a timer.
 window.getTabMetronomeDataIfReady = function () {
   try {
-    if (!api.tickCache) return 'NOT_READY';
+    // Also wait on boundsLookup -- computeTabMetronomeData's beatPoints
+    // need real rendered x-positions (api.boundsLookup.findBeat), and this
+    // is polled, so it's fine to just wait a bit longer for it rather than
+    // locking in a permanently-empty beatPoints from an early tickCache-only
+    // ready signal.
+    if (!api.tickCache || !api.boundsLookup) return 'NOT_READY';
     const result = computeTabMetronomeData();
     if (!result) return 'NOT_READY';
     return JSON.stringify(result);

@@ -1,0 +1,16 @@
+# Mac equivalent of requirements.txt -- the difference is torch/torchaudio:
+# requirements.txt pins a CUDA 12.1 build (this project's Windows machine has
+# an NVIDIA GPU); macOS has no CUDA, so use PyPI's plain builds instead, which
+# run on CPU everywhere and use Apple Silicon's GPU (via PyTorch's MPS
+# backend) automatically on M-series Macs. No special index URL needed.
+torch==2.5.1
+torchaudio==2.5.1
+demucs==4.1.0
+soundfile==0.14.0
+numpy==2.4.6
+librosa==0.11.0
+click==8.5.0
+pytest==9.2.0
+PySide6==6.12.0
+yt-dlp==2026.11.23
+requests==2.34.2

@@ -5,10 +5,55 @@ mixer, beats, click_track) -- no pipeline logic lives here, only widgets,
 threading glue, and wiring.
 """
 
+import base64
+import json
+import os
+import re
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+if sys.platform.startswith("win") and not getattr(sys, "frozen", False):
+    # A dev checkout's own .venv can sit anywhere on disk -- this project's
+    # own folder has a comma in it, which some PySide6/Qt builds mis-parse
+    # while self-locating their plugins directory, failing to start at all
+    # ("Could not find the Qt platform plugin 'windows' in ''" -- confirmed
+    # live: a bare QApplication([]) failed the same way until this was set,
+    # and succeeded once it was). Pointing QT_PLUGIN_PATH at PySide6's own
+    # bundled plugins directory explicitly sidesteps that self-detection
+    # entirely. A PyInstaller build (sys.frozen) computes its own plugin
+    # path via its own hook and must be left alone -- this project's build
+    # venv is deliberately kept outside any comma-containing path anyway
+    # (see PROGRESS.md), so frozen builds never hit this in the first place.
+    # Windows-only (sys.platform check above): this is a Windows Qt-plugin-
+    # loader quirk, not something seen on macOS/Linux, and the WebEngine
+    # binary this points at is named *.exe only on Windows -- applying this
+    # unconditionally would point QTWEBENGINEPROCESS_PATH at a file that
+    # doesn't exist by that name on macOS/Linux, actively overriding Qt's
+    # own (there, correct) auto-detection instead of just being a no-op.
+    import PySide6
+    os.environ.setdefault("QT_PLUGIN_PATH", str(Path(PySide6.__file__).parent / "plugins"))
+    # QtWebEngine (used by the tab view's embedded web widget) has its own,
+    # separate self-location logic for finding its sandboxed renderer
+    # process -- hits the same comma-in-path mangling independently of
+    # QT_PLUGIN_PATH above (confirmed live: the searched candidate paths in
+    # the "could not find Qt WebEngine Process" error had "Claude Code,
+    # TicTacToe" silently truncated to "Claude Code" mid-path, even though
+    # the real file exists exactly where it should). QTWEBENGINEPROCESS_PATH
+    # is the override QtWebEngine's own error message names for this.
+    os.environ.setdefault(
+        "QTWEBENGINEPROCESS_PATH",
+        str(Path(PySide6.__file__).parent / "QtWebEngineProcess.exe"),
+    )
+    # Same comma-mangling, third Qt subsystem: QtWebEngine's resources dir
+    # (icudtl.dat, the qtwebengine_resources*.pak files) self-location also
+    # truncates "Claude Code, TicTacToe" down to "Claude Code" and looks in
+    # the wrong place entirely -- override it the same way.
+    os.environ.setdefault(
+        "QTWEBENGINE_RESOURCES_PATH",
+        str(Path(PySide6.__file__).parent / "resources"),
+    )
 
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
@@ -20,7 +65,9 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -34,6 +81,8 @@ from PySide6.QtWidgets import (
 import soundfile as sf
 
 from beats.click_track import CLICK_MODES, beat_interval, build_separate_tracks
+from download.songsterr import fetch_songsterr_tab
+from download.youtube import DEFAULT_DOWNLOAD_DIR, download_youtube_audio
 from beats.detect import (
     BeatInfo,
     DEFAULT_TIME_SIGNATURE,
@@ -215,8 +264,15 @@ class MainWindow(QMainWindow):
         load_row.setSpacing(10)
         self.load_button = QPushButton("Load Song...")
         self.load_button.clicked.connect(self._on_load_clicked)
+        self.load_youtube_button = QPushButton("Load from YouTube...")
+        self.load_youtube_button.setToolTip(
+            "Paste a YouTube (or other yt-dlp supported site) link -- downloads "
+            "its audio and loads it as the song, same as picking a file."
+        )
+        self.load_youtube_button.clicked.connect(self._on_load_youtube_clicked)
         self.song_label = QLabel("No song loaded.")
         load_row.addWidget(self.load_button)
+        load_row.addWidget(self.load_youtube_button)
         load_row.addWidget(self.song_label, stretch=1)
         load_row.addWidget(QLabel("Theme:"))
         self.theme_combo = QComboBox()
@@ -399,8 +455,15 @@ class MainWindow(QMainWindow):
         tab_load_row.setSpacing(10)
         self.load_tab_button = QPushButton("Load Tab File...")
         self.load_tab_button.clicked.connect(self._on_load_tab_clicked)
+        self.load_songsterr_button = QPushButton("Load from Songsterr...")
+        self.load_songsterr_button.setToolTip(
+            "Paste a Songsterr tab page link -- fetches its note data and converts "
+            "it to a Guitar Pro file, same as picking one from disk."
+        )
+        self.load_songsterr_button.clicked.connect(self._on_load_songsterr_clicked)
         self.tab_label = QLabel("No tab loaded.")
         tab_load_row.addWidget(self.load_tab_button)
+        tab_load_row.addWidget(self.load_songsterr_button)
         tab_load_row.addWidget(self.tab_label, stretch=1)
         tab_load_row.addWidget(QLabel("Track:"))
         self.tab_track_combo = QComboBox()
@@ -517,7 +580,61 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self.tab_path = Path(path)
+        self._start_loading_tab(Path(path))
+
+    def _on_load_songsterr_clicked(self):
+        url, ok = QInputDialog.getText(
+            self, "Load from Songsterr", "Songsterr tab page link:",
+            QLineEdit.EchoMode.Normal, "",
+        )
+        url = url.strip()
+        if not ok or not url:
+            return
+        self._run_worker(
+            fetch_songsterr_tab, url,
+            status="Fetching tab data from Songsterr...",
+            on_success=self._on_songsterr_fetched,
+        )
+
+    def _on_songsterr_fetched(self, payload: dict):
+        # The actual conversion (building a Guitar Pro score from this raw
+        # data and exporting it) runs in the tab view's own page, not here --
+        # see TabSyncView.convert_songsterr_to_gp7 for why.
+        self.status_label.setText("Converting to Guitar Pro format...")
+        meta = payload.get("meta") or {}
+        self.tab_view.convert_songsterr_to_gp7(
+            payload, lambda result_json: self._on_songsterr_converted(result_json, meta)
+        )
+
+    def _on_songsterr_converted(self, result_json, meta: dict):
+        try:
+            result = json.loads(result_json) if isinstance(result_json, str) else {}
+        except ValueError:
+            result = {}
+        error = result.get("error")
+        if error:
+            QMessageBox.critical(self, "Error", f"Couldn't convert this Songsterr tab:\n{error}")
+            self.status_label.setText("Error converting Songsterr tab.")
+            return
+        encoded = result.get("base64")
+        if not encoded:
+            QMessageBox.critical(self, "Error", "Songsterr conversion returned no data.")
+            self.status_label.setText("Error converting Songsterr tab.")
+            return
+        DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        title = meta.get("title") or "songsterr-tab"
+        name = f"{meta['artist']} - {title}" if meta.get("artist") else title
+        out_path = DEFAULT_DOWNLOAD_DIR / f"{_sanitize_filename(name)}.gp"
+        out_path.write_bytes(base64.b64decode(encoded))
+        self._start_loading_tab(out_path)
+
+    def _start_loading_tab(self, path: Path):
+        """Shared tail of both load paths (a local file picked via
+        _on_load_tab_clicked, or a .gp file just converted from a Songsterr
+        link via _on_load_songsterr_clicked) -- from here on it makes no
+        difference where the file came from.
+        """
+        self.tab_path = path
         self.tab_label.setText(self.tab_path.name)
         self._tab_metronome_beats = None
         self._tab_first_tempo = None
@@ -768,6 +885,30 @@ class MainWindow(QMainWindow):
         self.seek_slider.setValue(int(position_ms))
         self.seek_slider.blockSignals(False)
         self.time_label.setText(f"{_fmt_ms(int(position_ms))} / {_fmt_ms(int(self._tab_audio_duration_ms))}")
+        # alphaTab pauses itself in place once the MIDI playback reaches the
+        # end (see the playerFinished handler in ui/tab_view/index.html) --
+        # this just keeps Python's own Play/Pause button and transport timer
+        # in sync with that, the same way _on_song_finished does for the
+        # real-song path.
+        if (
+            self._tab_audio_playing
+            and self._tab_audio_duration_ms > 0
+            and position_ms >= self._tab_audio_duration_ms
+        ):
+            self._tab_audio_playing = False
+            self.play_button.setText("Play")
+            self._transport_timer.stop()
+
+    def _on_tab_audio_finished(self, finished):
+        """Primary end-of-playback signal for tab-audio mode -- see
+        TabSyncView.get_tab_audio_finished for why this, not the position/
+        duration comparison in _on_tab_audio_position above, is the one
+        that's actually reliable here.
+        """
+        if finished and self._tab_audio_playing:
+            self._tab_audio_playing = False
+            self.play_button.setText("Play")
+            self._transport_timer.stop()
 
     def _on_tab_audio_duration(self, duration_ms):
         self._tab_audio_duration_ms = duration_ms or 0.0
@@ -786,13 +927,35 @@ class MainWindow(QMainWindow):
         """
         if self._tab_audio_mode:
             self.tab_view.get_tab_audio_position_ms(self._on_tab_audio_position)
+            self.tab_view.get_tab_audio_finished(self._on_tab_audio_finished)
             return
         position_ms = self.mixer.position_ms()
+        duration_ms = self.mixer.duration_ms()
         self.seek_slider.blockSignals(True)
         self.seek_slider.setValue(int(position_ms))
         self.seek_slider.blockSignals(False)
-        self.time_label.setText(f"{_fmt_ms(int(position_ms))} / {_fmt_ms(int(self.mixer.duration_ms()))}")
+        self.time_label.setText(f"{_fmt_ms(int(position_ms))} / {_fmt_ms(int(duration_ms))}")
         self.tab_view.update_position_ms(position_ms)
+        # The mixer has nothing left to render past the end (render_frames
+        # just holds position there, outputting silence) -- left alone,
+        # that meant playback stayed nominally "playing" forever in silence,
+        # and the only way out was pressing Stop, which rewinds to 0. Pause
+        # in place instead, once, the moment the real end is reached --
+        # skipped while looping, since reaching the loop's own end there is
+        # supposed to wrap, not stop.
+        if (
+            self.mixer.is_playing()
+            and not self.loop_checkbox.isChecked()
+            and duration_ms > 0
+            and position_ms >= duration_ms
+        ):
+            self._on_song_finished()
+
+    def _on_song_finished(self):
+        self.mixer.pause()
+        self.play_button.setText("Play")
+        self._transport_timer.stop()
+        self.tab_view.set_playing(False)
 
     # -- looping --------------------------------------------------------
 
@@ -899,7 +1062,29 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self.song_path = Path(path)
+        self._start_loading_song(Path(path))
+
+    def _on_load_youtube_clicked(self):
+        url, ok = QInputDialog.getText(
+            self, "Load from YouTube", "YouTube (or other yt-dlp supported site) link:",
+            QLineEdit.EchoMode.Normal, "",
+        )
+        url = url.strip()
+        if not ok or not url:
+            return
+        self._run_worker(
+            download_youtube_audio, url,
+            status="Downloading audio from YouTube...",
+            on_success=self._start_loading_song,
+        )
+
+    def _start_loading_song(self, path: Path):
+        """Shared tail of both load paths (a local file picked via
+        _on_load_clicked, or an MP3 yt-dlp just downloaded via
+        _on_load_youtube_clicked) -- from here on it makes no difference
+        where the audio came from.
+        """
+        self.song_path = path
         self.song_label.setText(self.song_path.name)
         self._loaded_stems_cache = {}
         self._aligned_tracks = None
@@ -1269,6 +1454,8 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool, status: str = ""):
         self.progress_bar.setVisible(busy)
         self.load_button.setEnabled(not busy)
+        self.load_youtube_button.setEnabled(not busy)
+        self.load_songsterr_button.setEnabled(not busy)
         for widget in (self.detect_button, self.export_button):
             widget.setEnabled(not busy and self.beat_info is not None)
         if status:
@@ -1316,6 +1503,15 @@ def _estimate_tab_offset_from_file(guitar_stem_path: Path, tab_onset_times_sec: 
 def _fmt_ms(ms: int) -> str:
     total_seconds = max(0, ms) // 1000
     return f"{total_seconds // 60}:{total_seconds % 60:02d}"
+
+
+def _sanitize_filename(name: str) -> str:
+    """A Songsterr title/artist can contain characters Windows filenames
+    can't (e.g. a "?" in a song title) -- replace them instead of letting
+    the write fail.
+    """
+    cleaned = re.sub(r'[<>:"/\\|?*]', "_", name).strip()
+    return cleaned or "songsterr-tab"
 
 
 def main():

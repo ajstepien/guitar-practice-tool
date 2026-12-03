@@ -6,6 +6,9 @@
 cache/
 output/
 
+# MP3s downloaded via "Load from YouTube..." -- same reason as cache/output.
+downloads/
+
 # Python
 __pycache__/
 *.pyc

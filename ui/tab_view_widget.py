@@ -105,6 +105,28 @@ class TabSyncView(QWebEngineView):
     def get_tab_audio_duration_ms(self, callback):
         self.page().runJavaScript("window.getTabAudioDurationMs();", callback)
 
+    def convert_songsterr_to_gp7(self, payload: dict, callback):
+        """Builds a Guitar Pro score from Songsterr's own revision JSON
+        (fetched over the network by download/songsterr.py) and exports it
+        as GP7 bytes, base64-encoded -- entirely inside this page, since the
+        actual conversion needs alphaTab's own Score/Beat/Note model and its
+        Gp7Exporter, both already loaded here for tab rendering, with no
+        Python equivalent. See index.html's window.convertSongsterrToGp7.
+        Calls back with a JSON string: `{"base64": "..."}` on success,
+        `{"error": "..."}` on failure.
+        """
+        payload_json = json.dumps(payload)
+        self.page().runJavaScript(f"window.convertSongsterrToGp7({json.dumps(payload_json)});", callback)
+
+    def get_tab_audio_finished(self, callback):
+        """One-shot: calls back with True at most once per tabAudioPlay(),
+        the moment alphaTab's own playerFinished has fired -- see
+        ui/tab_view/index.html's tabAudioFinished for why this, not a
+        position/duration comparison, is what ui/app.py's
+        _on_tab_audio_finished acts on.
+        """
+        self.page().runJavaScript("window.getTabAudioFinished();", callback)
+
     def set_tab_audio_volume(self, volume: float):
         self.page().runJavaScript(f"window.setTabAudioVolume({volume});")
 
