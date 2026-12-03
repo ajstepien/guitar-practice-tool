@@ -88,6 +88,50 @@ def test_count_in_lands_downbeat_one_beat_later(click_track, count_in_beats):
     )
 
 
+def test_count_in_shorter_than_lead_in_delays_song_instead_of_overlapping(click_track):
+    """When the song's own lead-in before the reference downbeat is longer
+    than the configured count-in (e.g. a long intro before beat detection's
+    first downbeat), the song must not start playing until the count-in's
+    own clicks are finished -- it must never sound at the same time as them,
+    even if that means the downbeat lands later than one beat after the
+    last click (see the comment in beats/click_track.py::_compute_timing).
+    """
+    path, true_bpm, true_times = click_track
+    info = detect_beats(path)
+    sr = 44100
+    count_in_beats = 4
+    interval = beat_interval(info.bpm)
+    count_in_duration = count_in_beats * interval
+
+    long_lead_in = count_in_duration + 1.5  # deliberately longer than the whole count-in
+    mix = np.zeros((sr * 20, 2), dtype=np.float32)
+    mix[0, :] = 1.0  # marks the song's own very first sample
+
+    result = build_backing_track(
+        mix, sr, info, click_mode="off", count_in_beats=count_in_beats,
+        downbeat_offset_sec=long_lead_in,
+    )
+
+    assert result.downbeat_in_output == pytest.approx(count_in_duration + long_lead_in, abs=TOLERANCE_SEC), (
+        "Downbeat should land after both the full count-in and the song's own lead-in, "
+        "since the lead-in is longer than the count-in and can't be preserved otherwise."
+    )
+
+    # Look only near the expected marker position -- the count-in's own
+    # clicks (always rendered, even with click_mode="off") also exceed this
+    # amplitude earlier in the output and aren't what this assertion checks.
+    window = int(TOLERANCE_SEC * result.samplerate)
+    center = int(round(count_in_duration * result.samplerate))
+    region = result.audio[max(0, center - window):center + window, 0]
+    marker_samples = np.flatnonzero(region > 0.5)
+    assert len(marker_samples) == 1, "Song's first-sample marker should survive exactly once."
+    marker_time = (max(0, center - window) + marker_samples[0]) / result.samplerate
+    assert marker_time == pytest.approx(count_in_duration, abs=TOLERANCE_SEC), (
+        f"The song's own first sample landed at {marker_time:.4f}s, before the count-in "
+        f"({count_in_duration:.4f}s) finished -- it should never start until the count-in is done."
+    )
+
+
 def test_start_bar_trim_still_resolves_on_count_in(click_track):
     """Phase 1e: trimming to a later bar (playback_start_sec) with
     downbeat_offset_sec=0.0 must still land the (now-trimmed) song's first

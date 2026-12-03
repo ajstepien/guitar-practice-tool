@@ -94,9 +94,19 @@ def _compute_timing(
         count_in_duration = count_in_beats * interval
         new_song_start = count_in_duration - downbeat_offset_sec
         if new_song_start < 0:
-            # The count-in is shorter than the lead-in before the reference
-            # downbeat; clamp rather than produce a negative-time overlay.
-            new_song_start = 0.0
+            # The song's own lead-in before the reference downbeat is longer
+            # than the count-in itself. Clamping to 0 here used to place that
+            # lead-in's audio starting at the same instant as the count-in's
+            # first click, so the two played on top of each other for the
+            # whole count-in (confirmed: a song whose detected first downbeat
+            # sits a few seconds into its intro, with a short count-in,
+            # audibly played that intro right under the clicks). Starting the
+            # song only once the count-in's own clicks are done keeps them
+            # from ever overlapping -- at the cost of the downbeat landing
+            # later than "one beat after the last click" in this one case,
+            # which is unavoidable without either cutting part of the song's
+            # intro or letting it play under the count-in.
+            new_song_start = count_in_duration
     else:
         new_song_start = 0.0
 

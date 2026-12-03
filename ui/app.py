@@ -147,6 +147,11 @@ class MainWindow(QMainWindow):
         # _recompute_loop_bounds, applied to the mixer there too.
         self._loop_bounds_ms: tuple[int, int] | None = None
         self._worker: Worker | None = None
+        # Whether "Hide setup options" was already checked before entering
+        # tab fullscreen (see _on_fullscreen_tab_toggled) -- restored on exit
+        # rather than always un-hiding, since the user may have wanted the
+        # setup controls hidden anyway.
+        self._settings_hidden_before_fullscreen: bool = False
 
         # Every stem's own full-length aligned array from the last rebuild
         # (see _build_aligned_tracks/_schedule_rebuild) -- the live mixer
@@ -219,6 +224,14 @@ class MainWindow(QMainWindow):
         self.theme_combo.setCurrentText(DEFAULT_THEME)
         self.theme_combo.currentTextChanged.connect(self._on_theme_changed)
         load_row.addWidget(self.theme_combo)
+        self.settings_toggle_button = QPushButton("Hide setup options")
+        self.settings_toggle_button.setCheckable(True)
+        self.settings_toggle_button.setToolTip(
+            "Hides the stem/tempo/count-in setup controls below so the tab view "
+            "has more room -- nothing you've set is lost, just out of sight."
+        )
+        self.settings_toggle_button.toggled.connect(self._on_settings_toggle)
+        load_row.addWidget(self.settings_toggle_button)
         layout.addLayout(load_row)
 
         self.progress_bar = QProgressBar()
@@ -243,8 +256,8 @@ class MainWindow(QMainWindow):
         self._rebuild_stem_checkboxes()
         layout.addWidget(self.stems_group)
 
-        beat_group = QGroupBox("Tempo / downbeat")
-        beat_layout = QHBoxLayout(beat_group)
+        self.beat_group = QGroupBox("Tempo / downbeat")
+        beat_layout = QHBoxLayout(self.beat_group)
         beat_layout.setSpacing(10)
         beat_layout.addWidget(QLabel("BPM:"))
         self.bpm_spin = QDoubleSpinBox()
@@ -268,10 +281,10 @@ class MainWindow(QMainWindow):
         self.detect_button = QPushButton("Re-detect")
         self.detect_button.clicked.connect(self._on_detect_clicked)
         beat_layout.addWidget(self.detect_button)
-        layout.addWidget(beat_group)
+        layout.addWidget(self.beat_group)
 
-        export_group = QGroupBox("Count-in / click / bar")
-        export_layout = QHBoxLayout(export_group)
+        self.export_group = QGroupBox("Count-in / click / bar")
+        export_layout = QHBoxLayout(self.export_group)
         export_layout.setSpacing(10)
         export_layout.addWidget(QLabel("Count-in beats:"))
         self.count_in_spin = QSpinBox()
@@ -310,15 +323,17 @@ class MainWindow(QMainWindow):
         )
         self.speed_spin.valueChanged.connect(self._schedule_rebuild)
         export_layout.addWidget(self.speed_spin)
-        layout.addWidget(export_group)
+        layout.addWidget(self.export_group)
 
-        action_row = QHBoxLayout()
+        self.action_row_widget = QWidget()
+        action_row = QHBoxLayout(self.action_row_widget)
+        action_row.setContentsMargins(0, 0, 0, 0)
         action_row.setSpacing(10)
         self.export_button = QPushButton("Export WAV...")
         self.export_button.clicked.connect(self._on_export_clicked)
         self.export_button.setProperty("accent", True)
         action_row.addWidget(self.export_button)
-        layout.addLayout(action_row)
+        layout.addWidget(self.action_row_widget)
 
         transport_group = QGroupBox("Playback")
         transport_layout = QVBoxLayout(transport_group)
@@ -419,6 +434,14 @@ class MainWindow(QMainWindow):
         self.auto_offset_button.setEnabled(False)
         self.auto_offset_button.clicked.connect(self._on_auto_detect_offset_clicked)
         tab_load_row.addWidget(self.auto_offset_button)
+        self.fullscreen_tab_button = QPushButton("⛶ Fullscreen tab")
+        self.fullscreen_tab_button.setCheckable(True)
+        self.fullscreen_tab_button.setToolTip(
+            "Hide the setup controls and fill the window with the tab view -- "
+            "press again (or Esc) to go back to normal."
+        )
+        self.fullscreen_tab_button.toggled.connect(self._on_fullscreen_tab_toggled)
+        tab_load_row.addWidget(self.fullscreen_tab_button)
         tab_layout.addLayout(tab_load_row)
 
         self.tab_audio_toggle = ToggleSwitch("Play tab's MIDI audio (instead of the song)")
@@ -1028,6 +1051,35 @@ class MainWindow(QMainWindow):
             speed=speed,
         )
 
+    def _on_settings_toggle(self, checked: bool):
+        """Hides the setup group boxes (stems/tempo/count-in/export) so the
+        tab view -- the only widget below them with stretch=1 in `layout` --
+        expands to fill the freed space, without touching Playback or Tab
+        sync (still useful while the rest is tucked away).
+        """
+        for widget in (
+            self.split_guitar_checkbox, self.stems_group,
+            self.beat_group, self.export_group, self.action_row_widget,
+        ):
+            widget.setVisible(not checked)
+        self.settings_toggle_button.setText("Show setup options" if checked else "Hide setup options")
+
+    def _on_fullscreen_tab_toggled(self, checked: bool):
+        """Same hide as 'Hide setup options', plus taking over the whole
+        screen -- Play/Stop, the seek bar, loop controls, and the tab's own
+        load/track/offset controls stay visible since they're still useful
+        mid-practice. Esc (see keyPressEvent) also exits this.
+        """
+        if checked:
+            self._settings_hidden_before_fullscreen = self.settings_toggle_button.isChecked()
+            self.settings_toggle_button.setChecked(True)
+            self.settings_toggle_button.setEnabled(False)
+            self.showFullScreen()
+        else:
+            self.showNormal()
+            self.settings_toggle_button.setEnabled(True)
+            self.settings_toggle_button.setChecked(self._settings_hidden_before_fullscreen)
+
     def _on_click_mode_changed(self, mode: str):
         """'tab' mode drives the metronome, export timing, and --start-bar
         entirely from the loaded tab's own tempo map (_tab_click_events_for_build,
@@ -1242,6 +1294,12 @@ class MainWindow(QMainWindow):
         self.mixer.shutdown()
         self.tab_view.shutdown()
         super().closeEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.fullscreen_tab_button.isChecked():
+            self.fullscreen_tab_button.setChecked(False)
+            return
+        super().keyPressEvent(event)
 
 
 def _estimate_tab_offset_from_file(guitar_stem_path: Path, tab_onset_times_sec: list[float]) -> tuple[float, float]:
